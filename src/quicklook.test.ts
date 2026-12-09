@@ -95,19 +95,13 @@ test('QuickLookManager: 非 macOS 平台返回 action: unsupported 供前端自�
 })
 
 test('pickLocalFolder / openWithSystem / revealInFileManager: 覆盖 macOS / Windows / Linux 跨平台命令', async () => {
-  const calls: Array<{ file: string; args: string[] }> = []
-
-  // Windows 文件夹选择器（PowerShell -EncodedCommand）
-  const winPick = await pickLocalFolder({
-    platform: 'win32',
-    execFileImpl: async (file, args) => {
-      calls.push({ file, args })
-      return { stdout: 'C:\\Users\\alice\\Docs\r\n', stderr: '' }
-    }
-  })
-  assert.deepEqual(winPick, { cancelled: false, path: 'C:\\Users\\alice\\Docs' })
-  assert.equal(calls[0].file, 'powershell.exe')
-  assert.deepEqual(calls[0].args, ['-NoProfile', '-STA', '-EncodedCommand', windowsFolderDialogCommand()])
+  const { file, args, env } = windowsFolderDialogCommand()
+  assert.equal(file, 'powershell.exe')
+  assert.deepEqual(args.slice(0, -1), ['-NoProfile', '-STA', '-Command'])
+  const script = args.at(-1)!
+  assert.match(script, /\$dialog\.Description = \$env:ORCA_FILE_EXPLORER_PICKER_PROMPT/)
+  assert.match(script, /Write-Output \$dialog\.SelectedPath/)
+  assert.ok(!script.includes(env.ORCA_FILE_EXPLORER_PICKER_PROMPT))
 
   // Linux 文件夹选择器：zenity 缺失时自动回退 kdialog
   const linuxCalls: string[] = []

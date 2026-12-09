@@ -79,7 +79,7 @@ test('parseOrcaHostListJson 与 SshHostRegistry: 正确映射 ssh:<id> -> 主机
         },
         {
           kind: 'ssh',
-          name: 'd1n41a25g01',
+          name: 'backup-box',
           id: 'ssh-backup',
           selector: '--host ssh:ssh-backup',
           connected: false
@@ -142,6 +142,43 @@ test('validateSshAlias 与 buildSshExecArgs: 严防选项注入与命令拼接�
   const res = await checkRemoteDirectory('dev-box', unusualPath, { pool: localPool() })
   assert.deepEqual(res, { ok: true, path: unusualPath })
 })
+
+for (const shell of ['sh', 'bash', 'zsh']) {
+  test(`${shell} 启动明文 SSH 脚本，复用同一进程查询、列出、读取并写回文件`, async () => {
+    const dir = fs.realpathSync(makeTempDir())
+    const name = "O'Brien 记录.txt"
+    const target = path.join(dir, name)
+    fs.writeFileSync(target, '开始\n')
+    let starts = 0
+    const pool = localPool({
+      start: alias => {
+        const command = buildSshExecArgs(alias).at(-1)!
+        assert.ok(command.startsWith("exec python3 -u -c '"))
+        assert.ok(command.includes('def handle(req):'))
+        starts++
+        return spawn(shell, ['-c', command])
+      }
+    })
+
+    const alias = 'shell-test'
+    const stat = await pool.request(alias, { action: 'stat', path: target })
+    assert.equal(stat.isFile, true)
+    const listing = await pool.request(alias, { action: 'list', path: dir })
+    assert.deepEqual((listing.entries as { name: string }[]).map(entry => entry.name), [name])
+    const original = await pool.request(alias, { action: 'read_shadow', path: target })
+    assert.equal(Buffer.from(String(original.dataBase64), 'base64').toString(), '开始\n')
+    const text = "更新 '内容'\n"
+    const written = await pool.request(alias, {
+      action: 'write_atomic', path: target, expectedSha256: original.sha256,
+      dataBase64: Buffer.from(text).toString('base64')
+    })
+    assert.equal(written.ok, true)
+    assert.equal(fs.readFileSync(target, 'utf8'), text)
+    const read = await pool.request(alias, { action: 'read_raw', path: target })
+    assert.equal(Buffer.from(String(read.dataBase64), 'base64').toString(), text)
+    assert.equal(starts, 1)
+  })
+}
 
 test('SSH 只读脚本真实执行测试: 支持空格、中文、特殊字符、隐藏文件与工作区匹配', async () => {
   const baseDir = makeTempDir('orca-file-explorer-test-ssh-py-')

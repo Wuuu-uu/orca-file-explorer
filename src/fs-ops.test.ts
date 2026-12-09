@@ -26,7 +26,8 @@ import {
   renameFsEntry,
   resolveExistingDirectory,
   searchInRoots,
-  validateEntryName
+  validateEntryName,
+  windowsTrashCommand
 } from './fs-ops.ts'
 import { IconThemeResolver } from './icon-theme.ts'
 import { PersistentSshSessionPool, REMOTE_PYTHON_SCRIPT, readRemotePreviewPayload } from './remote-ssh.ts'
@@ -304,9 +305,7 @@ test('buildMarkdownFileLink 正确编码空格、中文与 Windows 路径', () =
 test('moveToTrashSafe: Linux (gio trash / FreeDesktop Trash) 与 Windows (PowerShell 回收站) 跨平台路径', async () => {
   const root = makeTempDir()
   const fLinux = path.join(root, 'linux.txt')
-  const fWin = path.join(root, 'win.txt')
   fs.writeFileSync(fLinux, 'a', 'utf8')
-  fs.writeFileSync(fWin, 'b', 'utf8')
 
   const linuxExecs: Array<{ file: string; args: string[] }> = []
   const resLinux = await moveToTrashSafe(fLinux, {
@@ -319,22 +318,18 @@ test('moveToTrashSafe: Linux (gio trash / FreeDesktop Trash) 与 Windows (PowerS
   assert.equal(resLinux.ok, true)
   assert.deepEqual(linuxExecs, [{ file: 'gio', args: ['trash', '--', path.resolve(fLinux)] }])
 
-  let winCapturedFile = ''
-  let winCapturedArgs: string[] = []
-  let winCapturedEnvPath: string | undefined
-  const resWin = await moveToTrashSafe(fWin, {
-    platform: 'win32',
-    execFileImpl: async (file, args, opts) => {
-      winCapturedFile = file
-      winCapturedArgs = args
-      winCapturedEnvPath = opts?.env?.ORCA_FILE_EXPLORER_TRASH_TARGET
-      return { stdout: '', stderr: '' }
-    }
-  })
-  assert.equal(resWin.ok, true)
-  assert.equal(winCapturedFile, 'powershell.exe')
-  assert.equal(winCapturedArgs[2], '-EncodedCommand')
-  assert.equal(winCapturedEnvPath, path.resolve(fWin))
+  const target = "C:\\Docs\\项目 & O'Brien [3].txt"
+  const { file, args, env } = windowsTrashCommand(target, process.env)
+  assert.equal(file, 'powershell.exe')
+  assert.deepEqual(args.slice(0, -1), ['-NoProfile', '-NonInteractive', '-Command'])
+  const script = args.at(-1)!
+  assert.match(script, /\$env:ORCA_FILE_EXPLORER_TRASH_TARGET/)
+  assert.match(script, /-LiteralPath \$p/)
+  for (const method of ['DeleteDirectory', 'DeleteFile']) {
+    assert.ok(script.includes(method + "($p, 'OnlyErrorDialogs', 'SendToRecycleBin')"))
+  }
+  assert.ok(!script.includes(target) && !script.includes('\n'))
+  assert.equal(env.ORCA_FILE_EXPLORER_TRASH_TARGET, target)
 })
 
 test('readPreviewPayload 支持 Markdown、代码截断、SVG 净化与二进制信息', async () => {

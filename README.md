@@ -49,11 +49,18 @@ To write back UTF-8 text, explicitly save in the editor. The saved contents can 
 
 If the connection is warming up, wait a few seconds and save again. If the file changed elsewhere or the server’s reply timed out, copy your edits before reopening the file from the explorer to compare the remote contents.
 
-On macOS and Linux, copies live in `~/.cache/orca-file-explorer/remote-shadow/`. The sync index is `remote-shadow-index.json` alongside that folder. Windows uses the `orca-file-explorer` folder under `%LOCALAPPDATA%`. When the copies exceed 100 MiB, shutdown cleanup removes copies older than seven days that still match their saved baseline. Quick Look uses a separate temporary folder.
-
 ## Permissions and privacy
 
-The plugin runs a trusted Node.js worker under your operating-system account. It uses the local filesystem, system utilities, and SSH. It has no telemetry or external web service. Network activity for remote browsing and saving goes to the SSH hosts configured in Orca. Previews and icons do not need a CDN. Clicking an external Markdown link asks Orca to open it in your browser.
+File Explorer runs a trusted Node.js worker under your operating-system account. It makes no external web requests and collects no telemetry or usage analytics. Clicking an external link in a Markdown preview hands it to your browser.
+
+- **Local folders and icons.** The tree and previews read folders and files you browse. Create, rename, and trash actions change the local item you select. Icons come from the plugin or from an installed Orca icon theme on your machine.
+- **SSH configuration.** The plugin reads explicit host aliases from `~/.ssh/config` to check configured names. It discovers the hosts and environments available in Orca through the `orca` command-line tool. The plugin does not read SSH private keys for authentication. System OpenSSH handles credentials and can add a new host to `~/.ssh/known_hosts`.
+- **Remote file access.** Mounting or using a remote folder starts a system `ssh` connection to the configured host as needed. Remote `python3` runs a plain-text script. Its line-based JSON RPC protocol sends paths and contents over standard input and output, and matches each reply to its request by ID. No third-party service receives this data. [Remote script](./src/remote-ssh.ts)
+- **Local copies and sync index.** The plugin reads and writes `~/.cache/orca-file-explorer/` on macOS and Linux, or `%LOCALAPPDATA%\orca-file-explorer\` on Windows (the system temporary directory if that variable is unset). The `remote-shadow/` subfolder holds editable copies. The adjacent `remote-shadow-index.json` records their host, paths, and saved versions. These persist across sessions. When copies exceed 100 MiB, shutdown cleanup removes unchanged copies last accessed at least seven days ago, until the total is within the limit or no eligible copies remain.
+- **Quick Look and thumbnails.** On macOS, `qlmanage` opens Quick Look and generates PDF thumbnails, and `sips` resizes images. Remote Quick Look files go into a per-session `orca-file-explorer-ql-<id>/` folder in the system temporary directory. The plugin removes this folder on shutdown. Thumbnail processing also uses temporary files and removes them after conversion. Windows and Linux can use installed `magick` or `ffmpeg`, and Linux can also use `convert`.
+- **Orca workspaces.** The `orca` command-line tool discovers projects and workspaces, including those in connected Orca environments, and registers hidden folder workspaces so files can open in native tabs. The save hook only handles paths inside the remote-copy folder. It passes every other save through without reading, modifying, or intercepting the file.
+- **Native dialogs and trash.** macOS uses `osascript` for the folder picker and Finder trash. Windows uses `powershell.exe` for the picker and Recycle Bin, passing the prompt or path in an environment variable. Linux uses `zenity` or `kdialog` for the picker and `gio` for trash. If the trash utility is unavailable, macOS uses `~/.Trash` and Linux uses `$XDG_DATA_HOME/Trash` (default `~/.local/share/Trash`).
+- **Open and reveal.** When requested, the plugin calls `open` on macOS, `explorer.exe` on Windows, or `xdg-open` and `dbus-send` on Linux to open a file or show it in the file manager.
 
 | Orca permission or hook | How File Explorer uses it |
 | --- | --- |
@@ -78,7 +85,7 @@ Changes take effect while the panel is open.
 
 ## Development
 
-Orca loads the TypeScript source directly. From the repository root, run the following commands with Orca on your path. The test suite uses Node.js, Python 3, and Unix utilities such as `mkfifo`. On Linux, use `orca-ide` if that is the name of your Orca CLI.
+Orca loads the TypeScript source directly. From the repository root, run the following commands with Orca on your path. The test suite uses Node.js, Python 3, `sh`, `bash`, `zsh`, and Unix utilities such as `mkfifo`. On Linux, use `orca-ide` if that is the name of your Orca CLI.
 
 ```sh
 orca plugin types . --json
@@ -92,4 +99,4 @@ The last command prints a catalog entry for the current Git commit. Tests cover 
 
 ## License
 
-File Explorer is distributed under the [MIT License](./LICENSE). The bundled CSV parser includes its [upstream license](./src/vendor/csv-parse/LICENSE).
+File Explorer is distributed under the [MIT License](./LICENSE).

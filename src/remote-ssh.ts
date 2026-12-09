@@ -387,11 +387,11 @@ for line in sys.stdin.buffer:
         result = {"ok": False, "error": str(e)}
     result["id"] = req_id
     result["serverTimeMs"] = time.monotonic() * 1000
-    print("${FRAME_PREFIX}" + json.dumps(result, separators=(",", ":")), flush=True)
+    print('${FRAME_PREFIX}' + json.dumps(result, separators=(",", ":")), flush=True)
 `.trim()
 
-const REMOTE_PYTHON_B64 = Buffer.from(REMOTE_PYTHON_SCRIPT, 'utf8').toString('base64')
-const REMOTE_BOOTSTRAP = `exec python3 -u -c "import base64;exec(base64.b64decode('${REMOTE_PYTHON_B64}'))"`
+// SSH 将命令交给远端 shell。每个单引号都需要结束引用、写入单引号，再恢复引用。
+const REMOTE_BOOTSTRAP = `exec python3 -u -c '${REMOTE_PYTHON_SCRIPT.replaceAll("'", "'\\''")}'`
 
 export const SSH_ALIAS_MISMATCH_HINT = () => t('aliasMismatch')
 

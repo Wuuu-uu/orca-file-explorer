@@ -1,5 +1,3 @@
-import { Parser } from './vendor/csv-parse/index.js'
-
 export interface TableSummary {
   dataRows: number
   numericColumns: number[]
@@ -9,12 +7,19 @@ export interface TableSummary {
 export const numericCell = /^[+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:\s*%)?$/
 
 export function tableParser(language: string, onRow?: (row: string[]) => void) {
+  const delimiter = language === 'tsv' ? '\t' : ','
+  // 普通文字整段读取，分隔符、引号和换行逐个处理。
+  const tokens = language === 'tsv' ? /[^"\t\r\n]+|[\s\S]/g : /[^",\r\n]+|[\s\S]/g
+  let field = ''
+  let row: string[] = []
+  let state: 'plain' | 'quoted' | 'closingQuote' = 'plain'
+  let atStart = true
+  let afterCR = false
   let records = 0
   const columnTypes = new Map<number, boolean>()
-  const parser = new Parser({
-    delimiter: language === 'tsv' ? '\t' : ',', bom: true,
-    relax_column_count: true, relax_quotes: true, skip_records_with_error: true
-  }).on('data', row => {
+
+  function finishRow() {
+    row.push(field)
     if (records > 0) {
       row.forEach((cell, column) => {
         if (columnTypes.get(column) === false) return
@@ -24,13 +29,56 @@ export function tableParser(language: string, onRow?: (row: string[]) => void) {
     }
     records++
     onRow?.(row)
-  })
+    row = []
+    field = ''
+    state = 'plain'
+  }
+
+  function write(text: string) {
+    if (!text) return
+    if (atStart && text.startsWith('\uFEFF')) text = text.slice(1)
+    atStart = false
+    for (const [token] of text.matchAll(tokens)) {
+      if (afterCR) {
+        afterCR = false
+        if (token === '\n') continue
+      }
+      if (state === 'quoted') {
+        if (token === '"') state = 'closingQuote'
+        else field += token
+        continue
+      }
+      if (token === delimiter) {
+        row.push(field)
+        field = ''
+        state = 'plain'
+      } else if (token === '\r' || token === '\n') {
+        finishRow()
+        afterCR = token === '\r'
+      } else if (token === '"' && state === 'closingQuote') {
+        field += '"'
+        state = 'quoted'
+      } else if (token === '"' && field === '') {
+        state = 'quoted'
+      } else {
+        // 宽松读取带有不配对引号的普通文字，保留原有引号。
+        if (state === 'closingQuote') field = '"' + field + '"'
+        field += token
+        state = 'plain'
+      }
+    }
+  }
+
+  function end(text = '') {
+    write(text)
+    if (state !== 'quoted' && (row.length || field || state === 'closingQuote')) finishRow()
+  }
 
   function summary(): TableSummary {
     const numericColumns = [...columnTypes].filter(([, numeric]) => numeric).map(([column]) => column)
     return { dataRows: Math.max(0, records - 1), numericColumns }
   }
-  return { parser, summary }
+  return { parser: { write, end }, summary }
 }
 
 export function previewRows(text: string, language: string, truncated = false) {

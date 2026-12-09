@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "file-explorer",
   "name": "File Explorer",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Browse local and SSH files in Orca. Open files in native tabs, save remote text with conflict checks, and preview code, JSON, logs, and CSV in the sidebar.",
   "icon": "assets/icon.png",
   "cover": {

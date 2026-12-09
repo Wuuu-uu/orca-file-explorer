@@ -860,19 +860,21 @@ export type TrashExecFileFn = (
   options?: { timeout?: number; env?: NodeJS.ProcessEnv }
 ) => Promise<{ stdout: string; stderr: string }>
 
-function windowsTrashCommand(): string {
+export function windowsTrashCommand(target: string, env: NodeJS.ProcessEnv) {
   const script = [
+    "$ErrorActionPreference = 'Stop'",
     'Add-Type -AssemblyName Microsoft.VisualBasic',
     '$p = $env:ORCA_FILE_EXPLORER_TRASH_TARGET',
-    `if (-not $p) { throw '${t('invalidPath')}' }`,
-    'if (Test-Path -LiteralPath $p -PathType Container) {',
-    "  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, 'OnlyErrorDialogs', 'SendToRecycleBin')",
-    '} else {',
-    "  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin')",
-    '}'
-  ].join('\n')
-
-  return Buffer.from(script, 'utf16le').toString('base64')
+    "if (Test-Path -LiteralPath $p -PathType Container) { " +
+      "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, 'OnlyErrorDialogs', 'SendToRecycleBin') " +
+      "} else { " +
+      "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin') }"
+  ].join('; ')
+  return {
+    file: 'powershell.exe',
+    args: ['-NoProfile', '-NonInteractive', '-Command', script],
+    env: { ...env, ORCA_FILE_EXPLORER_TRASH_TARGET: target }
+  }
 }
 
 function formatFreeDesktopDeletionDate(now = new Date()): string {
@@ -950,7 +952,7 @@ async function moveToLinuxFreeDesktopTrash(
  * 跨平台安全移到废纸篓 / 回收站（严禁直接永久删除）：
  * - macOS：优先 Finder AppleScript（argv 传参防注入），回退 ~/.Trash；
  * - Linux：优先 `gio trash -- <path>`，回退 FreeDesktop `$XDG_DATA_HOME/Trash/files` 或 `~/.local/share/Trash/files`；
- * - Windows：PowerShell `-EncodedCommand` + 环境变量传路径调用 `Microsoft.VisualBasic.FileIO.FileSystem` 移入回收站。
+ * - Windows：PowerShell 从环境变量读取路径，调用 Microsoft.VisualBasic 移入回收站。
  */
 export async function moveToTrashSafe(
   targetPath: string,
@@ -1009,14 +1011,8 @@ export async function moveToTrashSafe(
       }
     } else if (platform === 'win32') {
       try {
-        await execImpl(
-          'powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-EncodedCommand', windowsTrashCommand()],
-          {
-            timeout: 15_000,
-            env: { ...env, ORCA_FILE_EXPLORER_TRASH_TARGET: resolved }
-          }
-        )
+        const command = windowsTrashCommand(resolved, env)
+        await execImpl(command.file, command.args, { timeout: 15_000, env: command.env })
         return { ok: true }
       } catch (err) {
         return {

@@ -31,7 +31,7 @@ export type SpawnFn = (
 export type SystemExecFileFn = (
   file: string,
   args: string[],
-  options?: { timeout?: number; signal?: AbortSignal }
+  options?: { timeout?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv }
 ) => Promise<{ stdout: string; stderr: string }>
 
 export interface QuickLookManagerOptions {
@@ -291,24 +291,26 @@ export class RemoteQuickLookCache {
   }
 }
 
-export function windowsFolderDialogCommand(): string {
+export function windowsFolderDialogCommand() {
   const script = [
+    "$ErrorActionPreference = 'Stop'",
     '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     'Add-Type -AssemblyName System.Windows.Forms',
     '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
-    `$dialog.Description = '${t('chooseFolder')}'`,
-    'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {',
-    '  Write-Output $dialog.SelectedPath',
-    '}'
-  ].join('\n')
-
-  return Buffer.from(script, 'utf16le').toString('base64')
+    '$dialog.Description = $env:ORCA_FILE_EXPLORER_PICKER_PROMPT',
+    'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.SelectedPath }'
+  ].join('; ')
+  return {
+    file: 'powershell.exe',
+    args: ['-NoProfile', '-STA', '-Command', script],
+    env: { ...process.env, ORCA_FILE_EXPLORER_PICKER_PROMPT: t('chooseFolder') }
+  }
 }
 
 /**
  * 跨平台弹出系统原生文件夹选择器；用户取消时静默返回 cancelled: true。
  * - darwin: osascript choose folder
- * - win32: PowerShell FolderBrowserDialog（-EncodedCommand 防注入）
+ * - win32: PowerShell FolderBrowserDialog 从环境变量读取提示文字
  * - linux: 依次尝试 zenity / kdialog
  */
 export async function pickLocalFolder(
@@ -350,11 +352,8 @@ export async function pickLocalFolder(
 
   if (platform === 'win32') {
     try {
-      const { stdout } = await execImpl(
-        'powershell.exe',
-        ['-NoProfile', '-STA', '-EncodedCommand', windowsFolderDialogCommand()],
-        execOpts
-      )
+      const command = windowsFolderDialogCommand()
+      const { stdout } = await execImpl(command.file, command.args, { ...execOpts, env: command.env })
       if (options.signal?.aborted) return { cancelled: true }
       const picked = stdout.trim()
       if (!picked) {

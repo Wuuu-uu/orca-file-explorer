@@ -49,11 +49,18 @@ orca plugin install Wuuu-uu/orca-file-explorer
 
 提示正在连接时，等待几秒后再次保存。遇到版本冲突或服务器回复超时，请先复制自己的修改，再从文件浏览器重新打开文件，核对远端内容。
 
-macOS 和 Linux 的副本目录为 `~/.cache/orca-file-explorer/remote-shadow/`，旁边的 `remote-shadow-index.json` 保存同步记录。Windows 使用 `%LOCALAPPDATA%` 下的 `orca-file-explorer` 目录。副本合计超过 100 MiB 时，插件会在关闭时清理超过七天未访问、内容仍与已记录版本一致的副本。Quick Look 使用独立的临时目录。
-
 ## 权限与隐私
 
-插件的 Node.js 后台进程以当前系统账号运行，会使用本地文件系统、系统工具和 SSH。插件没有遥测，也不请求外部网络服务。远端浏览和保存使用 Orca 中配置的 SSH 主机。预览和图标均无需联网下载。在 Markdown 中主动点击外部链接时，Orca 会交给浏览器打开。
+插件的 Node.js 后台进程以当前系统账号运行。插件不向外部网站发送请求，也不收集遥测数据或使用统计。在 Markdown 预览中主动点击外部链接时，Orca 会交给浏览器打开。
+
+- **本地目录与图标。** 文件树与预览会读取你浏览的目录和文件。在菜单中新建、重命名或移到回收站时，插件会修改你选定的本地项目。图标来自插件自身或本机已安装的 Orca 图标主题。
+- **SSH 配置。** 插件只读访问 `~/.ssh/config`，从中识别明确配置的主机别名并校验名称。Orca 中可用的主机和环境由 `orca` 命令行工具列出。插件不会为身份验证读取 SSH 私钥文件。认证由系统 OpenSSH 负责，它可能将新主机记录到 `~/.ssh/known_hosts`。
+- **远端文件访问。** 挂载或操作远端目录时，插件按需通过系统 `ssh` 连接已配置的主机，并使用远端 `python3` 运行明文脚本。文件路径和内容通过这条连接传递。标准输入和标准输出每行传输一条 JSON 消息，请求和响应通过编号匹配。插件不会将这些数据发送给第三方服务。[查看远端脚本](./src/remote-ssh.ts)
+- **远端副本与同步索引。** 插件在 macOS 和 Linux 上读写 `~/.cache/orca-file-explorer/`，在 Windows 上使用 `%LOCALAPPDATA%\orca-file-explorer\`（未设置该变量时使用系统临时目录）。`remote-shadow/` 存放可编辑副本，旁边的 `remote-shadow-index.json` 记录主机、路径和保存时的版本。两者都可以跨会话使用。副本合计超过 100 MiB 时，插件会在关闭时清理至少七天未访问、内容仍与保存版本一致的副本，直至回到容量上限内或没有符合条件的副本。
+- **快速查看与缩略图。** 在 macOS 上，`qlmanage` 打开 Quick Look（快速查看）并生成 PDF 缩略图，`sips` 缩放图片。远端快速查看文件存放在系统临时目录下本次会话专用的 `orca-file-explorer-ql-<id>/` 中，插件关闭时会清理该目录。生成缩略图的临时文件在转换结束时清理。Windows 和 Linux 可调用已安装的 `magick` 或 `ffmpeg`，Linux 还可调用 `convert`。
+- **Orca 工作区。** `orca` 命令行工具负责发现项目和工作区，包括已连接 Orca 环境中的工作区，并按需注册隐藏文件夹工作区，供原生标签页打开文件。保存钩子只处理远端副本目录内的文件。保存其他文件时，插件直接放行，不读取、修改或拦截该文件。
+- **选择目录与回收站。** macOS 使用 `osascript` 选择目录或通过 Finder 移到废纸篓。Windows 使用 `powershell.exe` 选择目录或移到回收站，提示文字和目标路径分别通过环境变量传入。Linux 使用 `zenity` 或 `kdialog` 选择目录，使用 `gio` 移到回收站。系统回收站工具不可用时，macOS 使用 `~/.Trash`，Linux 使用 `$XDG_DATA_HOME/Trash`（默认为 `~/.local/share/Trash`）。
+- **打开或定位文件。** 当你选择对应菜单操作时，插件在 macOS 上调用 `open`，在 Windows 上调用 `explorer.exe`，在 Linux 上调用 `xdg-open` 或 `dbus-send`，用默认程序打开文件或在文件管理器中定位。
 
 | Orca 权限或钩子 | 实际用途 |
 | --- | --- |
@@ -78,7 +85,7 @@ macOS 和 Linux 的副本目录为 `~/.cache/orca-file-explorer/remote-shadow/`�
 
 ## 本地开发
 
-Orca 直接加载 TypeScript 源码。确保终端可以运行 Orca 命令行，然后在仓库根目录执行以下命令。测试需要 Node.js、Python 3 和 `mkfifo` 等 Unix 工具。如果 Linux 上的命令名为 `orca-ide`，请使用该名称。
+Orca 直接加载 TypeScript 源码。确保终端可以运行 Orca 命令行，然后在仓库根目录执行以下命令。测试需要 Node.js、Python 3、`sh`、`bash`、`zsh` 和 `mkfifo` 等 Unix 工具。如果 Linux 上的命令名为 `orca-ide`，请使用该名称。
 
 ```sh
 orca plugin types . --json
@@ -92,4 +99,4 @@ orca plugin release-entry . --json
 
 ## 许可证
 
-本项目采用 [MIT 许可证](./LICENSE)。随附的 CSV 解析器保留了[上游许可证](./src/vendor/csv-parse/LICENSE)。
+本项目采用 [MIT 许可证](./LICENSE)。
