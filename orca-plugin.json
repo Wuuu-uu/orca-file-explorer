@@ -1,0 +1,132 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "file-explorer",
+  "name": "File Explorer",
+  "version": "1.0.0",
+  "description": "Browse local and SSH files in Orca. Open files in native tabs, save remote text with conflict checks, and preview code, JSON, logs, and CSV in the sidebar.",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "File Explorer plugin cover showing local folders and an SSH remote host in one file tree alongside train.py"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-dark.png",
+      "theme": "dark",
+      "alt": "Python code in the editor beside a file tree with local folders and train.py selected on the SSH host gpu-cluster",
+      "caption": "Browse local and SSH folders in the same sidebar and open files in Orca tabs."
+    },
+    {
+      "path": "assets/screenshot-light.png",
+      "theme": "light",
+      "alt": "A Markdown README beside an inline preview of metrics.csv with 24 data rows and five numeric columns",
+      "caption": "Preview CSV data alongside an open document. Numeric headers and values are right-aligned."
+    }
+  ],
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "explorer",
+        "title": "File Explorer",
+        "icon": "folder",
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "settings": [
+      {
+        "key": "language",
+        "title": "Language",
+        "description": "Choose the language for the panel, dialogs, and save notifications.",
+        "type": "string",
+        "enum": [
+          "auto",
+          "en",
+          "zh-CN"
+        ],
+        "enumLabels": [
+          "Auto (Follow System)",
+          "English",
+          "简体中文"
+        ],
+        "default": "auto"
+      },
+      {
+        "key": "showHiddenFiles",
+        "title": "Show hidden files",
+        "description": "Include files and folders whose names begin with a dot.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "excludePatterns",
+        "title": "Excluded names",
+        "description": "Hide these comma-separated file and folder names in the tree and search results.",
+        "type": "string",
+        "default": ".git,node_modules,__pycache__,.DS_Store,.venv,dist,build,.next,.cache"
+      },
+      {
+        "key": "iconThemePlugin",
+        "title": "Icon theme plugin",
+        "description": "Use auto to discover installed icon themes, preferring stablyai.orca-material-icons. You can also enter a plugin folder name or absolute path.",
+        "type": "string",
+        "default": "auto"
+      },
+      {
+        "key": "autoBridgeLocalFolders",
+        "title": "Open local folders in native tabs",
+        "description": "Register a hidden Orca folder workspace when opening a file outside an existing workspace.",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "hooks": [
+      {
+        "event": "editor.save.before"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ],
+  "author": {
+    "name": "Wuuu-uu",
+    "url": "https://github.com/Wuuu-uu"
+  },
+  "repository": "https://github.com/Wuuu-uu/orca-file-explorer",
+  "homepage": "https://github.com/Wuuu-uu/orca-file-explorer"
+}

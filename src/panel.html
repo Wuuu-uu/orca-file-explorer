@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title data-i18n="appTitle">File Explorer</title>
+  <link rel="stylesheet" href="./panel.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <!-- 浏览模式 -->
+    <section id="treeView" class="view">
+      <header class="toolbar">
+        <button id="btnNavBack" class="icon-btn" type="button" data-i18n-title="backTip" title="Go back to the previous chat or workspace" data-i18n-aria-label="back" aria-label="Go back">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M12.5 8H3.75M7.25 4.25L3.5 8l3.75 3.75" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <div class="search-wrap">
+          <svg class="search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.3" />
+            <path d="M10.5 10.5L13.5 13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+          </svg>
+          <input
+            id="searchInput"
+            class="search-input"
+            type="text"
+            data-i18n-placeholder="searchPlaceholder" placeholder="Search filenames (/)"
+            data-i18n-aria-label="searchFiles" aria-label="Search filenames"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="clearSearchBtn" class="search-clear" type="button" data-i18n-title="clearSearch" title="Clear search" data-i18n-aria-label="clearSearch" aria-label="Clear search" hidden>
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <div class="toolbar-actions">
+          <button id="btnAddFolder" class="icon-btn" type="button" data-i18n-title="addLocal" title="Add local folder" data-i18n-aria-label="addLocal" aria-label="Add local folder">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button id="btnImportOrca" class="icon-btn" type="button" data-i18n-title="importTip" title="Import an Orca project or enter a local or SSH path" data-i18n-aria-label="importOrPath" aria-label="Import an Orca project or enter a path">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5A1.25 1.25 0 0 1 3.75 3.25h2.7l1.2 1.35h4.6a1.25 1.25 0 0 1 1.25 1.25v5.9A1.25 1.25 0 0 1 12.25 13h-8.5A1.25 1.25 0 0 1 2.5 11.75V4.5Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+              <path d="M8 6.5v3.5M6.5 8.5L8 10l1.5-1.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="btnToggleHidden" class="icon-btn" type="button" data-i18n-title="hiddenTip" title="Show or hide dotfiles" data-i18n-aria-label="toggleHidden" aria-label="Toggle hidden files" aria-pressed="false">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M1.75 8s2.25-4 6.25-4 6.25 4 6.25 4-2.25 4-6.25 4-6.25-4-6.25-4Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+              <circle cx="8" cy="8" r="1.75" stroke="currentColor" stroke-width="1.25" />
+            </svg>
+          </button>
+          <button id="btnCollapseAll" class="icon-btn" type="button" data-i18n-title="collapseAll" title="Collapse all" data-i18n-aria-label="collapseAll" aria-label="Collapse all">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.5 6.25L8 3l3.5 3.25M4.5 13L8 9.75 11.5 13" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="btnRefresh" class="icon-btn" type="button" data-i18n-title="refresh" title="Refresh" data-i18n-aria-label="refresh" aria-label="Refresh">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M12.75 8A4.75 4.75 0 1 1 11.3 4.55" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+              <path d="M11.75 2.5v2.4h-2.4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- 轻量导入 / 手输路径浮层（支持本机与 SSH 主机） -->
+      <div id="importDrawer" class="import-drawer" hidden>
+        <div class="import-head">
+          <span class="import-title" data-i18n="importProject">Import an Orca project</span>
+          <button id="closeImportBtn" class="icon-btn" type="button" data-i18n-title="close" title="Close" data-i18n-aria-label="close" aria-label="Close">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <div id="importList" class="import-list"></div>
+        <form id="manualPathForm" class="manual-path-form">
+          <select id="manualHostSelect" class="manual-host-select" data-i18n-aria-label="chooseHost" aria-label="Choose this computer or an SSH host" hidden>
+            <option value="local" data-i18n="localHost">This computer</option>
+          </select>
+          <input
+            id="manualPathInput"
+            class="manual-path-input"
+            type="text"
+            data-i18n-placeholder="localPathExample" placeholder="Or paste a path, e.g. ~/Documents"
+            data-i18n-aria-label="enterPath" aria-label="Enter an absolute folder path"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button class="manual-path-submit" type="submit" data-i18n="add">Add</button>
+        </form>
+      </div>
+
+      <!-- 极简空状态（严格保持 3 元素） -->
+      <div id="emptyState" class="empty-state" hidden>
+        <p class="empty-text" data-i18n="noFolders">No folders yet</p>
+        <button id="emptyAddBtn" class="primary-btn" type="button" data-i18n="addFolder">Add folder</button>
+        <button id="emptyImportLink" class="text-link" type="button" data-i18n="orImport">Or import an Orca project</button>
+      </div>
+
+      <!-- 文件树 / 搜索结果滚动容器 -->
+      <main id="treeScroll" class="tree-scroll" tabindex="0" role="tree" data-i18n-aria-label="fileTree" aria-label="File tree">
+        <div id="treeContainer" class="tree-container"></div>
+      </main>
+    </section>
+
+    <!-- 面板内嵌预览模式 -->
+    <section id="previewView" class="view" hidden>
+      <header class="preview-header">
+        <button id="previewBackBtn" class="icon-btn preview-back" type="button" data-i18n-title="backToTreeTip" title="Back to file tree (Esc)" data-i18n-aria-label="backToTree" aria-label="Back to file tree">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M9.75 3.5L5.25 8l4.5 4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <div class="preview-title-group" id="previewTitleGroup">
+          <img id="previewIcon" class="node-icon" alt="" hidden />
+          <span id="previewName" class="preview-filename">
+            <span id="previewNameHead" class="filename-head"></span><span id="previewNameTail" class="filename-tail"></span>
+          </span>
+        </div>
+        <div class="preview-actions">
+          <button id="previewModeBtn" class="mode-toggle" type="button" hidden></button>
+          <button id="previewQuickLookBtn" class="icon-btn" type="button" data-i18n-title="quickLookTip" title="Quick Look (Space)" data-i18n-aria-label="quickLookLabel" aria-label="Quick Look">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M1.75 8s2.25-4 6.25-4 6.25 4 6.25 4-2.25 4-6.25 4-6.25-4-6.25-4Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+              <circle cx="8" cy="8" r="1.75" stroke="currentColor" stroke-width="1.25" />
+            </svg>
+          </button>
+          <button id="previewOrcaBtn" class="icon-btn" type="button" data-i18n-title="nativeTab" title="Open in an Orca tab" data-i18n-aria-label="nativeTab" aria-label="Open in an Orca tab" hidden>
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M6.5 3.5H3.75A1.25 1.25 0 0 0 2.5 4.75v7.5A1.25 1.25 0 0 0 3.75 13.5h7.5a1.25 1.25 0 0 0 1.25-1.25V9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+              <path d="M9 2.5h4.5V7M13.25 2.75L7.5 8.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="previewSystemBtn" class="icon-btn" type="button" data-i18n-title="openSystem" title="Open in default app" data-i18n-aria-label="openSystem" aria-label="Open in default app">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.5" y="3" width="11" height="10" rx="1.5" stroke="currentColor" stroke-width="1.25" />
+              <path d="M2.5 6h11" stroke="currentColor" stroke-width="1.25" />
+            </svg>
+          </button>
+          <button id="previewFinderBtn" class="icon-btn" type="button" data-i18n-title="showFileManager" title="Show in file manager" data-i18n-aria-label="showFileManager" aria-label="Show in file manager">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2 4.5A1.25 1.25 0 0 1 3.25 3.25h2.9l1.2 1.35h5.4A1.25 1.25 0 0 1 14 5.85v5.9A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75V4.5Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="previewCopyLinkBtn" class="icon-btn" type="button" data-i18n-title="copyMarkdown" title="Copy Markdown link" data-i18n-aria-label="copyMarkdown" aria-label="Copy Markdown link">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M6.75 9.25l2.5-2.5M5.5 7.5L4.25 8.75a2.12 2.12 0 1 0 3 3L8.5 10.5M10.5 8.5l1.25-1.25a2.12 2.12 0 1 0-3-3L7.5 5.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </header>
+      <div id="previewBody" class="preview-body" tabindex="0"></div>
+    </section>
+
+    <!-- 右键菜单（全插件唯一允许投影的元素） -->
+    <div id="contextMenu" class="context-menu" role="menu" hidden></div>
+
+    <!-- 轻量单行反馈提示 -->
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <script type="module" src="./panel.ts"></script>
+</body>
+</html>
