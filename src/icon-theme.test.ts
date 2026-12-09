@@ -219,3 +219,23 @@ test('getDefaultOrcaPluginsDirs: 按 macOS / Windows / Linux 正确探测插件�
     '/home/alice/.local/share/orca/plugins'
   ])
 })
+
+test('主题 JSON 和 SVG 的真实路径在主题内，超大文件使用内置图标', () => {
+  const root = makeTempDir()
+  const outside = makeTempDir()
+  fs.writeFileSync(path.join(root, 'orca-plugin.json'), JSON.stringify({ contributes: { iconThemes: [{ id: 'dark', path: 'theme.json' }] } }))
+  const theme = JSON.stringify({ icons: { file: 'image.svg' } })
+  fs.writeFileSync(path.join(outside, 'theme.json'), theme)
+  fs.symlinkSync(path.join(outside, 'theme.json'), path.join(root, 'theme.json'))
+  const resolver = new IconThemeResolver({ pluginsDir: root, preferredPlugin: root })
+  assert.equal(resolver.getMeta().available, false)
+  fs.unlinkSync(path.join(root, 'theme.json'))
+  fs.writeFileSync(path.join(root, 'theme.json'), theme)
+  fs.writeFileSync(path.join(outside, 'image.svg'), '<svg><title>outside</title></svg>')
+  fs.symlinkSync(path.join(outside, 'image.svg'), path.join(root, 'image.svg'))
+  fs.writeFileSync(path.join(root, 'large.svg'), ' '.repeat(256 * 1024 + 1))
+  assert.ok(resolver.reload().available)
+  const icons = resolver.loadIconsBatch([BUILTIN_FILE_KEY, 'image.svg', 'large.svg'], 'dark')
+  assert.equal(icons['image.svg'], icons[BUILTIN_FILE_KEY])
+  assert.equal(icons['large.svg'], icons[BUILTIN_FILE_KEY])
+})

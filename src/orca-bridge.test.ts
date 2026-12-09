@@ -17,6 +17,7 @@ import {
   isUnsafeRemoteBridgeRoot,
   locateOrcaBinary,
   mapDesktopWorkspaces,
+  newFolderSetupForRollback,
   mergeWorkspaceLists,
   openOrBridgeLocalFile,
   openOrBridgeRemoteFile,
@@ -141,6 +142,7 @@ test('bridgeLocalFolderWorkspace: 自动注册隐藏工作区并调用 project.s
 
   // 场景 A：project.setHidden 成功
   let workspaceListCalls = 0
+  let hidden = false
   let capturedOrcaApi: OrcaWorkerApi | null = null
   const hostA = mockHost({
     results: {
@@ -167,6 +169,7 @@ test('bridgeLocalFolderWorkspace: 自动注册隐藏工作区并调用 project.s
         projects: [
           {
             id: 'repo:repo-123',
+            hidden,
             name: 'slides',
             kind: 'folder',
             hostId: 'local',
@@ -175,7 +178,7 @@ test('bridgeLocalFolderWorkspace: 自动注册隐藏工作区并调用 project.s
         ],
         truncated: false
       }),
-      'project.setHidden': () => ({ hostId: 'local', hidden: true })
+      'project.setHidden': () => { hidden = true; return { hostId: 'local', hidden } }
     }
   })
 
@@ -195,6 +198,7 @@ test('bridgeLocalFolderWorkspace: 自动注册隐藏工作区并调用 project.s
     retryDelayMs: 0,
     execOrca: async (bin, args) => {
       cliCallsA.push({ bin, args })
+      if (args[1] === 'list') return { stdout: JSON.stringify({ result: { repos: [] } }), stderr: '' }
       return {
         stdout: JSON.stringify({ ok: true, result: { repo: { id: 'repo-123', path: targetDir } } }),
         stderr: ''
@@ -208,8 +212,10 @@ test('bridgeLocalFolderWorkspace: 自动注册隐藏工作区并调用 project.s
     assert.equal(resA.workspaceId, 'ws-folder-bridged')
     assert.equal(resA.relativePath, 'talk.pdf')
   }
-  assert.equal(cliCallsA.length, 1)
-  assert.deepEqual(cliCallsA[0].args, ['repo', 'add', '--path', targetDir, '--kind', 'folder', '--json'])
+  assert.deepEqual(cliCallsA.map(c => c.args), [
+    ['repo', 'list', '--environment', 'local', '--json'],
+    ['repo', 'add', '--environment', 'local', '--path', targetDir, '--kind', 'folder', '--json']
+  ])
   const setHiddenCall = hostA.calls.find((c) => c.method === 'project.setHidden')
   assert.ok(setHiddenCall)
   assert.deepEqual(setHiddenCall?.params, {
@@ -265,19 +271,20 @@ test('bridgeLocalFolderWorkspace: 自动注册隐藏工作区并调用 project.s
     retryDelayMs: 0,
     execOrca: async (_bin, args) => {
       cliCallsB.push(args)
+      if (args[1] === 'list') return { stdout: JSON.stringify({ result: { repos: [] } }), stderr: '' }
       if (args[1] === 'add') {
         return {
           stdout: JSON.stringify({ ok: true, result: { repo: { id: 'repo-456' } } }),
           stderr: ''
         }
       }
-      return { stdout: JSON.stringify({ ok: true }), stderr: '' }
+      return { stdout: JSON.stringify({ result: { repo: { id: 'repo-456', hiddenAt: 1 } } }), stderr: '' }
     }
   })
 
   assert.equal(resB.ok, true)
-  assert.equal(cliCallsB.length, 2)
-  assert.deepEqual(cliCallsB[1], ['repo', 'hide', '--repo', 'id:repo-456', '--json'])
+  assert.equal(cliCallsB.length, 3)
+  assert.deepEqual(cliCallsB[2], ['repo', 'hide', '--environment', 'local', '--host', 'local', '--repo', 'id:repo-456', '--json'])
   await workerB.deactivate()
 })
 
@@ -1090,4 +1097,34 @@ test('openOrBridgeLocalFile 与 openOrBridgeRemoteFile: 并发操作过期 isSta
   )
 
   await worker.deactivate()
+})
+
+test('敏感配置目录、子目录及指向其文件或目录的链接均拒绝自动桥接', () => {
+  const home = makeBridgeTempDir()
+  const publicDir = path.join(home, 'public')
+  fs.mkdirSync(publicDir)
+  for (const name of ['.ssh', '.gnupg', '.aws', '.kube', '.orca', '.config']) {
+    const dir = path.join(home, name, 'nested')
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, 'item')
+    fs.writeFileSync(file, 'example')
+    const fileLink = path.join(publicDir, name + '-file')
+    const dirLink = path.join(publicDir, name + '-dir')
+    fs.symlinkSync(file, fileLink)
+    fs.symlinkSync(dir, dirLink, 'dir')
+    for (const target of [file, fileLink, path.join(dirLink, 'item')]) {
+      assert.equal(resolveSafeBridgeDir(target, publicDir, { homeDir: home }).ok, false, target)
+    }
+  }
+  assert.ok(resolveSafeBridgeDir(path.join(publicDir, 'notes'), publicDir, { homeDir: home }).ok)
+})
+
+test('隐藏失败后只选择这次新增并与本机目录匹配的文件夹注册', () => {
+  const dir = makeBridgeTempDir()
+  const setup = { id: 'folder-setup', repoId: 'registered-folder', path: dir, kind: 'folder', hostId: 'local' }
+  assert.equal(newFolderSetupForRollback(setup.repoId, dir, new Set(), [setup]), setup.id)
+  assert.equal(newFolderSetupForRollback(setup.repoId, dir, new Set([setup.repoId]), [setup]), undefined)
+  for (const change of [{ path: path.dirname(dir) }, { hostId: 'ssh:other' }, { kind: 'git' }, { repoId: 'existing' }]) {
+    assert.equal(newFolderSetupForRollback(setup.repoId, dir, new Set(), [{ ...setup, ...change }]), undefined)
+  }
 })

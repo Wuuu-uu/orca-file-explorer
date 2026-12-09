@@ -1,5 +1,5 @@
 // Worker 端到端单元测试（基于 orca/testing mountWorker），覆盖全部 21 个 handler（含自动隐藏桥接、返回上一页与 SSH 远端）的严格 JsonValue 校验。
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
@@ -158,6 +158,7 @@ test('worker: 覆盖全部 21 个 handler（含 nav.back、自动隐藏桥接与
   const sshWsPath = '/home/alice/demo-workspace'
   const sshManualPath = '/home/alice/extra-data'
   let slidesBridged = false
+  let slidesHidden = false
 
   const host = mockHost({
     results: {
@@ -213,6 +214,7 @@ test('worker: 覆盖全部 21 个 handler（含 nav.back、自动隐藏桥接与
           },
           {
             id: 'repo:repo-slides',
+            hidden: slidesHidden,
             name: 'slides',
             kind: 'folder',
             hostId: 'local',
@@ -221,7 +223,7 @@ test('worker: 覆盖全部 21 个 handler（含 nav.back、自动隐藏桥接与
         ],
         truncated: false
       }),
-      'project.setHidden': () => ({ hostId: 'local', hidden: true }),
+      'project.setHidden': () => { slidesHidden = true; return { hostId: 'local', hidden: slidesHidden } },
       'workspace.open': () => ({ opened: true }),
       'editor.open': () => ({ opened: true }),
       'commands.run': () => ({ ran: true })
@@ -258,6 +260,7 @@ test('worker: 覆盖全部 21 个 handler（含 nav.back、自动隐藏桥接与
             retryDelayMs: 0,
             execOrca: async (_bin, args) => {
               bridgedCliCalls.push(args)
+              if (args[1] === 'list') return { stdout: JSON.stringify({ result: { repos: [] } }), stderr: '' }
               if (args[0] === 'repo' && args[1] === 'add') {
                 slidesBridged = true
                 return {
@@ -457,8 +460,8 @@ test('worker: 覆盖全部 21 个 handler（含 nav.back、自动隐藏桥接与
   const openBridged = await strictRequest(worker, 'explorer.open.orca', { path: deckFile })
   assert.equal(openBridged.opened, true)
   assert.equal(openBridged.bridged, true)
-  assert.equal(bridgedCliCalls.length, 1)
-  assert.deepEqual(bridgedCliCalls[0], ['repo', 'add', '--path', rootSlides, '--kind', 'folder', '--json'])
+  assert.equal(bridgedCliCalls.length, 2)
+  assert.deepEqual(bridgedCliCalls[1], ['repo', 'add', '--environment', 'local', '--path', rootSlides, '--kind', 'folder', '--json'])
   assert.ok(host.calls.some((c) => c.method === 'project.setHidden'))
   assert.ok(
     host.calls.some(
@@ -556,6 +559,20 @@ test('worker: 覆盖全部 21 个 handler（含 nav.back、自动隐藏桥接与
   assert.equal(finderRes.ok, true)
   assert.deepEqual(revealedFinder, [rootSlides])
 
+  // 使用真实挂载和目录链接，移到废纸篓时只处理链接目录项。
+  const external = makeTempDir()
+  const link = path.join(rootSlides, 'linked-folder')
+  fs.symlinkSync(external, link, 'dir')
+  fs.writeFileSync(path.join(external, 'keep.txt'), 'keep')
+  const blockedCreate = await strictRequest(worker, 'explorer.fs.create', { parentDir: link, name: 'new.txt', isDir: false, variant: 'dark' })
+  const blockedRename = await strictRequest(worker, 'explorer.fs.rename', { targetPath: path.join(link, 'keep.txt'), newName: 'renamed.txt', variant: 'dark' })
+  const blockedTrash = await strictRequest(worker, 'explorer.fs.trash', { targetPath: path.join(link, 'keep.txt') })
+  assert.deepEqual([blockedCreate.ok, blockedRename.ok, blockedTrash.ok], [false, false, false])
+  assert.deepEqual(fs.readdirSync(external), ['keep.txt'])
+  assert.equal((await strictRequest(worker, 'explorer.fs.trash', { targetPath: link })).ok, true)
+  assert.equal(fs.existsSync(link), false)
+  assert.equal(fs.readFileSync(path.join(external, 'keep.txt'), 'utf8'), 'keep')
+
   // 17, 18, 19. explorer.fs.create / rename / trash
   const created = await strictRequest(worker, 'explorer.fs.create', {
     parentDir: rootSlides,
@@ -611,6 +628,18 @@ test('worker: 覆盖全部 21 个 handler（含 nav.back、自动隐藏桥接与
       return c.method === 'editor.open' && params.workspaceId === 'ws-local-slides-hidden' &&
         params.path === path.relative(rootSlides, local).split(path.sep).join('/')
     }))
+  }
+
+  const draft = path.join(rootSlides, 'dev-box', insideFile)
+  fs.writeFileSync(draft, 'local draft')
+  for (const [language, message] of [['en', /unsynced local draft/], ['zh-CN', /本机未同步草稿/]] as const) {
+    await strictRequest(worker, 'explorer.settings.update', { language })
+    const reopened = await strictRequest(worker, 'explorer.open.orca', { path: insideFile, hostId: sshHostId, sshTarget: 'stale-alias' })
+    assert.equal(reopened.opened, true)
+    assert.equal(fs.readFileSync(draft, 'utf8'), 'local draft')
+    const notice = host.calls.filter(c => c.method === 'notifications.show').at(-1)?.params as { body: string }
+    assert.match(notice.body, message)
+    assert.match(notice.body, /Cmd\+S/)
   }
 
   const wsUpdatedPost = worker.posts.find((p) => p.event === 'explorer.workspaces.updated')
@@ -985,6 +1014,56 @@ test('worker: 桌面打开失败或远端文件不存在时返回面板预览及
   }
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+test('后台重新发现主机：重命名使用新别名，删除后拒绝旧面板请求', async () => {
+  const dir = makeTempDir()
+  const file = path.join(dir, 'example.txt')
+  fs.writeFileSync(file, 'example')
+  const host = { id: 'test-host', hostId: 'ssh:test-host', name: 'before', selector: 'ssh:test-host', connected: true }
+  const entries = [host]
+  const worker = await mountWorker({ default: api => workerMain.activateWithDeps(api, {
+    sshPool: realDaemon(), sshRegistry: new SshHostRegistry({ loader: async () => entries.map(item => ({ ...item })) })
+  }), deactivate: workerMain.deactivate })
+  const preview = () => strictRequest(worker, 'explorer.preview', { hostId: host.hostId, sshTarget: 'before', path: file, variant: 'dark' })
+  try {
+    assert.equal((await preview()).sshTarget, 'before')
+    host.name = 'after'
+    assert.equal((await preview()).sshTarget, 'after')
+    entries.pop()
+    assert.ok((await preview()).error)
+  } finally { await worker.deactivate() }
+})
+
+test('停用时取消在途远端快速查看，等待子进程退出并清理私有缓存', async () => {
+  const dir = makeTempDir()
+  const file = path.join(dir, 'example.txt')
+  fs.writeFileSync(file, 'example')
+  const cache = new RemoteQuickLookCache({ baseDir: path.join(dir, 'cache') })
+  let started!: () => void
+  const ready = new Promise<void>(resolve => { started = resolve })
+  let child!: ChildProcessWithoutNullStreams
+  const pool = new PersistentSshSessionPool({ start: () => {
+    child = spawn('python3', ['-u', '-c', REMOTE_PYTHON_SCRIPT])
+    child.once('spawn', () => { child.kill('SIGSTOP'); started() })
+    return child
+  } })
+  const worker = await mountWorker({ default: api => workerMain.activateWithDeps(api, {
+    platform: 'darwin', sshPool: pool, remoteQlCache: cache,
+    sshRegistry: new SshHostRegistry({ loader: async () => [
+      { id: 'test', hostId: 'ssh:test', name: 'local-python', selector: 'ssh:test', connected: true }
+    ] })
+  }), deactivate: workerMain.deactivate })
+  try {
+    const preview = strictRequest(worker, 'explorer.quicklook.toggle', { hostId: 'ssh:test', path: file })
+    await ready
+    await worker.deactivate()
+    assert.equal((await preview).action, 'cancelled')
+    assert.ok(child.signalCode || child.exitCode !== null)
+    assert.equal(fs.existsSync(cache.getBaseDir()), false)
+  } finally {
+    await pool.disposeAll()
+  }
 })
 
 test('worker 审校回归: mapped runtime 项目展示、挂载串行队列、并发打开与 QuickLook 最新序号防乱序及 SSH 别名校验', async () => {

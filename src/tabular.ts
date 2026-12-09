@@ -1,9 +1,22 @@
 export interface TableSummary {
   dataRows: number
   numericColumns: number[]
+  partial?: boolean
 }
 
-// 本地和远端共用此数值格式。逗号只能出现在三位分组中。
+export function parseTableSummary(input: unknown): TableSummary | undefined {
+  if (!input || typeof input !== 'object') return
+  const row = input as Record<string, unknown>
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  const columns = (value: unknown): value is number[] => Array.isArray(value) && value.every(count)
+  if (!count(row.dataRows) || ('shownDataRows' in row && !count(row.shownDataRows)) ||
+      ('numericCols' in row && !columns(row.numericCols)) || ('numericColumns' in row && !columns(row.numericColumns))) return
+  const numericColumns = row.numericColumns ?? row.numericCols
+  if (!columns(numericColumns)) return
+  return { dataRows: row.dataRows, numericColumns, ...(row.partial === true && { partial: true }) }
+}
+
+// 逗号只能出现在三位分组中。
 export const numericCell = /^[+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:\s*%)?$/
 
 export function tableParser(language: string, onRow?: (row: string[]) => void) {

@@ -136,7 +136,7 @@ test('validateSshAlias 与 buildSshExecArgs: 严防选项注入与命令拼接�
   const args = buildSshExecArgs('dev-box')
   assert.deepEqual(args.slice(0, -1), [
     '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=25', '-o', 'ServerAliveInterval=15',
-    '-o', 'ServerAliveCountMax=3', '-o', 'StrictHostKeyChecking=accept-new', '--', 'dev-box'
+    '-o', 'ServerAliveCountMax=3', '--', 'dev-box'
   ])
   assert.equal(args.join(' ').includes(unusualPath), false)
   const res = await checkRemoteDirectory('dev-box', unusualPath, { pool: localPool() })
@@ -146,7 +146,7 @@ test('validateSshAlias 与 buildSshExecArgs: 严防选项注入与命令拼接�
 for (const shell of ['sh', 'bash', 'zsh']) {
   test(`${shell} 启动明文 SSH 脚本，复用同一进程查询、列出、读取并写回文件`, async () => {
     const dir = fs.realpathSync(makeTempDir())
-    const name = "O'Brien 记录.txt"
+    const name = "O'Brien ² 记录.txt"
     const target = path.join(dir, name)
     fs.writeFileSync(target, '开始\n')
     let starts = 0

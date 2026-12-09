@@ -1,5 +1,6 @@
 // 跨平台系统交互模块测试：macOS Quick Look 单实例开关状态机 + macOS/Windows/Linux 目录选择、系统打开与文件管理器定位。
 import { EventEmitter } from 'node:events'
+import { resolveExistingDirectory } from './fs-ops.ts'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -8,6 +9,7 @@ import {
   QuickLookManager,
   RemoteQuickLookCache,
   windowsFolderDialogCommand,
+  folderPickerPath,
   openWithSystem,
   pickLocalFolder,
   revealInFileManager,
@@ -231,10 +233,14 @@ test('QuickLookManager + RemoteQuickLookCache: 支持远端逻辑 key 秒关、�
   const mtimeMs = 1796812800000
 
   assert.equal(cache.getCachedFile(alias, remotePath, content.length, mtimeMs), null)
+  fs.chmodSync(cacheDir, 0o755)
   const written = await cache.writeCachedFile(alias, remotePath, content.length, mtimeMs, content)
   assert.equal(path.extname(written), '.png')
   assert.equal(path.basename(written), 'figure 1.png')
   assert.equal(cache.getCachedFile(alias, remotePath, content.length, mtimeMs), written)
+  assert.equal(fs.statSync(path.dirname(written)).mode & 0o777, 0o700)
+  assert.equal(fs.statSync(cacheDir).mode & 0o777, 0o700)
+  assert.equal(fs.statSync(written).mode & 0o777, 0o600)
   // mtime 变化后缓存键失效，不会错读旧文件
   assert.equal(cache.getCachedFile(alias, remotePath, content.length, mtimeMs + 1000), null)
 
@@ -262,4 +268,15 @@ test('QuickLookManager + RemoteQuickLookCache: 支持远端逻辑 key 秒关、�
   // cleanup 彻底删除临时缓存目录
   cache.cleanup()
   assert.equal(fs.existsSync(cacheDir), false)
+})
+
+test('目录选择器路径保留末尾空格并只删除命令输出的换行', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-file-explorer-test-picker-'))
+  tempDirs.push(root)
+  const folder = path.join(root, '项目 ')
+  fs.mkdirSync(folder)
+  for (const ending of ['\r\n', '\n', '']) {
+    const result = await resolveExistingDirectory(folderPickerPath(folder + ending), 'picker')
+    assert.deepEqual(result, { ok: true, path: folder })
+  }
 })

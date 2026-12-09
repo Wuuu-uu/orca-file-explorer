@@ -1,8 +1,8 @@
 // Markdown 安全渲染与 XSS 过滤、代码高亮测试。
 import { assert, test, beforeEach } from 'orca/testing'
 import { setLocale } from './i18n.ts'
-import { formatJson, highlightCode, renderMarkdownSafe, sanitizeHref, tablePreview } from './markdown.ts'
-import { previewRows } from './tabular.ts'
+import { formatJson, highlightCode, renderMarkdownSafe, sanitizeHref, tablePreview, tablePreviewParts } from './markdown.ts'
+import { parseTableSummary, previewRows, type TableSummary } from './tabular.ts'
 
 beforeEach(() => setLocale('zh-CN'))
 
@@ -170,4 +170,29 @@ test('renderMarkdownSafe: 支持四反引号及以上与波浪线围栏嵌套代
   ].join('\n')
   const trickyHtml = renderMarkdownSafe(tricky)
   assert.ok(trickyHtml.includes('普通段落结尾'))
+})
+
+test('表格摘要拒绝无效计数与列编号，渲染改用本地解析结果', () => {
+  const valid = { dataRows: 3, shownDataRows: 1, numericCols: [0] }
+  assert.deepEqual(parseTableSummary(valid), { dataRows: 3, numericColumns: [0] })
+  for (const invalid of [{ dataRows: '<count>' }, { dataRows: -1 }, { shownDataRows: 1.5 },
+    { numericCols: [Number.MAX_SAFE_INTEGER + 1] }, { numericColumns: [null] }, { numericCols: '0' }]) {
+    const value = { ...valid, ...invalid }
+    assert.equal(parseTableSummary(value), undefined)
+    assert.equal(tablePreviewParts('name\nabc', 'csv', false, value as unknown as TableSummary).label, '1 行')
+  }
+  const summary = { dataRows: 60, numericColumns: [], partial: true }
+  assert.match(tablePreviewParts('name\nabc\n', 'csv', true, summary).label, /至少读到 60 行/)
+})
+
+test('引用深度限制为 16 层，链接和纯文本 URL 内的下划线保留', () => {
+  const html = renderMarkdownSafe('> '.repeat(20) + 'note')
+  assert.equal(html.match(/<blockquote>/g)?.length, 16)
+  assert.ok(html.includes('note'))
+  const url = 'https://example.org/__docs__/guide'
+  const links = renderMarkdownSafe('[__Guide__](' + url + ') ' + url + ' __正文__')
+  assert.ok(links.includes('href="' + url + '"'))
+  assert.ok(links.includes('</a> ' + url + ' <strong>正文</strong>'))
+  const labeledUrl = renderMarkdownSafe('**[' + url + '](' + url + ')**')
+  assert.ok(labeledUrl.includes('>' + url + '</a></strong>'))
 })

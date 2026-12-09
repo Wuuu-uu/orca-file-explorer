@@ -6,7 +6,7 @@ import type {
   PluginRequestOutput,
   PluginRequests
 } from 'orca'
-import { escapeHtml, formatJson, highlightCode, renderMarkdownSafe, tablePreview } from './markdown.ts'
+import { buildMarkdownLink, escapeHtml, formatJson, highlightCode, renderMarkdownSafe, tablePreviewParts } from './markdown.ts'
 import {
   LOCAL_HOST_ID,
   getParentPath,
@@ -292,16 +292,7 @@ function formatDateShort(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
-function buildMarkdownLink(absPath: string, name: string): string {
-  const isWinDrive = /^[a-zA-Z]:[\\/]/.test(absPath)
-  const normalized = isWinDrive ? absPath.replace(/\\/g, '/') : absPath
-  const encoded = normalized
-    .split('/')
-    .map((seg, idx) => (isWinDrive && idx === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
-    .join('/')
-  const url = isWinDrive ? `file:///${encoded}` : `file://${encoded}`
-  return `[${name}](${url})`
-}
+
 
 function formatSshCopyPath(sshTarget: string | undefined, hostLabel: string | undefined, remotePath: string): string {
   const host = sshTarget || hostLabel || 'ssh'
@@ -2440,7 +2431,12 @@ function renderPreview(): void {
     const source = p.text ?? ''
     if (table && !previewAltMode) {
       const view = document.createElement('div')
-      view.innerHTML = tablePreview(source, p.language!, p.truncated, p.tableSummary)
+      const parts = tablePreviewParts(source, p.language!, p.truncated, p.tableSummary)
+      const banner = document.createElement('div')
+      banner.className = 'preview-banner'
+      banner.textContent = parts.label
+      view.innerHTML = parts.table
+      view.prepend(banner)
       frag.appendChild(view)
     } else {
       const text = json && !previewAltMode ? formatJson(source, p.language!) : source

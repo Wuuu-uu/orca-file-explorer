@@ -273,13 +273,29 @@ function isUnsafePosixSharedPoolOrSystemRoot(dirPath: string): boolean {
  * - Windows 盘符根（如 `C:\`）或 UNC 根
  * - 当前用户主目录 `os.homedir()` 及其祖先目录（同时按 `realpathSync` + `statSync` 的 `dev + ino` 核对真实身份，防 macOS `/System/Volumes/Data/Users/...` 绕过）
  */
+function canonicalBridgePath(value: string, options: UnsafeBridgeRootOptions): string {
+  try { return (options.realpathSync ?? fs.realpathSync)(value) } catch { return value }
+}
+
+function sensitiveBridgePath(value: string, options: UnsafeBridgeRootOptions): boolean {
+  const platform = options.platform ?? process.platform
+  const paths = platform === 'win32' ? path.win32 : path.posix
+  const home = options.homeDir ?? os.homedir()
+  const actual = canonicalBridgePath(value, options)
+  return ['.ssh', '.gnupg', '.aws', '.kube', '.orca', '.config'].some(name => {
+    const sensitive = paths.join(home, name)
+    return isSameOrAncestorForPlatform(sensitive, value, platform) ||
+      isSameOrAncestorForPlatform(canonicalBridgePath(sensitive, options), actual, platform)
+  })
+}
+
 export function isUnsafeBridgeRoot(
   dirPath: string,
   options: UnsafeBridgeRootOptions = {}
 ): boolean {
   const platform = options.platform ?? process.platform
   const trimmed = dirPath.trim()
-  if (!trimmed) return true
+  if (!trimmed || sensitiveBridgePath(dirPath, options)) return true
 
   // 系统根 / 盘符根 / UNC 根
   if (trimmed === '/' || trimmed === '\\' || /^[a-zA-Z]:[\\/]?$/.test(trimmed)) {
@@ -356,6 +372,9 @@ export function resolveSafeBridgeDir(
   const platform = options.platform ?? process.platform
   const pathMod = platform === 'win32' ? path.win32 : path.posix
 
+  if (sensitiveBridgePath(absPath, options) || sensitiveBridgePath(pathMod.dirname(absPath), options)) {
+    return { ok: false, reason: UNSAFE_ROOT_BRIDGE_HINT() }
+  }
   if (mountedRootPath) {
     const normRoot = pathMod.resolve(mountedRootPath)
     if (!isUnsafeBridgeRoot(normRoot, options)) {
@@ -724,6 +743,47 @@ function findDeepestContainingRoot(absPath: string, mountedLocalRoots: readonly 
  * 4. 立即通过 `project.setHidden`（失败则回退 `orca repo hide`）从左侧栏隐藏；
  * 5. 刷新 `workspace.list` 返回匹配的 `workspaceId` 与 `relativePath`。
  */
+interface LocalFolderSetup {
+  id: string
+  repoId: string
+  hostId: string
+  kind: string
+  path: string
+}
+
+export function newFolderSetupForRollback(repoId: string, dir: string, previous: ReadonlySet<string>, setups: LocalFolderSetup[]) {
+  if (previous.has(repoId)) return undefined
+  return setups.find(s => s.repoId === repoId && s.hostId === LOCAL_HOST_ID && s.kind === 'folder' &&
+    canonicalBridgePath(s.path, {}) === canonicalBridgePath(dir, {}))?.id
+}
+
+export async function rollbackNewFolderRegistration(
+  bin: string, run: NonNullable<BridgeLocalDeps['execOrca']>, id: string, dir: string, previous: ReadonlySet<string>
+): Promise<void> {
+  const local = ['--environment', 'local']
+  const query = async (args: string[]) => JSON.parse((await run(bin, [...args, ...local, '--json'])).stdout).result
+  const { setups } = await query(['project', 'setups', '--host', 'local'])
+  const setupId = newFolderSetupForRollback(id, dir, previous, setups)
+  if (!setupId) throw new Error(t('shadowProjectMissing'))
+  const list = await query(['worktree', 'list', '--repo', 'id:' + id])
+  const root = list.worktrees[0]
+  if (!root || list.totalCount !== 1 || root.id !== id + '::' + root.path ||
+      canonicalBridgePath(root.path, {}) !== canonicalBridgePath(dir, {})) {
+    throw new Error(t('bridgeInUse'))
+  }
+  const terminals = await query(['terminal', 'list', '--worktree', 'id:' + root.id])
+  if (terminals.totalCount !== 0) throw new Error(t('bridgeInUse'))
+  // Orca 为新注册的目录自动保存一个根工作区；移除这条记录需要 --force。
+  await query(['project', 'setup-delete', '--host', 'local', '--setup', setupId, '--force'])
+}
+
+async function hideLocalProject(orca: OrcaWorkerApi, projectId: string): Promise<boolean> {
+  const result = await orca.host.call('project.setHidden', { projectId, hostId: LOCAL_HOST_ID, hidden: true })
+  if (!result.hidden || result.hostId !== LOCAL_HOST_ID) return false
+  const { projects } = await orca.host.call('project.list', {})
+  return projects.some(p => p.id === projectId && (!p.hostId || p.hostId === LOCAL_HOST_ID) && p.hidden === true)
+}
+
 export async function bridgeLocalFolderWorkspace(
   orca: OrcaWorkerApi,
   absPath: string,
@@ -742,7 +802,7 @@ export async function bridgeLocalFolderWorkspace(
       const { projects } = await orca.host.call('project.list', {})
       const project = projects.find((p) => (!p.hostId || p.hostId === LOCAL_HOST_ID) && p.path && path.resolve(p.path) === exactRoot)
       if (!project) return { ok: false, reason: t('shadowProjectMissing'), workspaces }
-      if (!project.hidden) await orca.host.call('project.setHidden', { projectId: project.id, hostId: LOCAL_HOST_ID, hidden: true })
+      if (!project.hidden && !await hideLocalProject(orca, project.id)) return { ok: false, reason: t('hideShadowFailed'), workspaces }
     }
     return {
       ok: true,
@@ -776,47 +836,50 @@ export async function bridgeLocalFolderWorkspace(
     deps.execOrca ??
     ((bin: string, args: string[]) => execOrcaCli(bin, args, { platform: deps.platform }))
 
-  let repoId: string | null = null
-  const environment = exactRoot ? ['--environment', 'local'] : []
+  const local = ['--environment', 'local']
+  let createdId: string | undefined
+  let previousIds = new Set<string>()
   try {
-    const addRes = await runCli(orcaBin, ['repo', 'add', ...environment, '--path', safe.dir, '--kind', 'folder', '--json'])
-    repoId = extractRepoId(parseJsonSafe(addRes.stdout))
-  } catch (err) {
-    const msg = withDetail('registerFailed', err)
-    return { ok: false, reason: t('bridgeFailed', msg), workspaces }
-  }
-
-  // 立即从 Orca 左侧栏隐藏，避免污染项目列表
-  let hiddenOk = false
-  if (orca.host.has('project.list') && orca.host.has('project.setHidden')) {
-    try {
-      const projRes = await orca.host.call('project.list', {})
-      const normBridge = path.resolve(safe.dir)
-      const matchedProj = projRes.projects.find((p) => {
-        if (p.hostId !== null && p.hostId !== LOCAL_HOST_ID) return false
-        if (repoId && (p.id === repoId || p.id === `repo:${repoId}`)) return true
-        return Boolean(p.path) && path.resolve(p.path) === normBridge
-      })
-      if (matchedProj) {
-        await orca.host.call('project.setHidden', {
-          projectId: matchedProj.id,
-          hostId: LOCAL_HOST_ID,
-          hidden: true
-        })
-        hiddenOk = true
+    const list = await runCli(orcaBin, ['repo', 'list', ...local, '--json'])
+    const repos: { id: string; path: string; sshConnectionId?: string }[] = JSON.parse(list.stdout).result.repos
+    previousIds = new Set(repos.map(repo => repo.id))
+    const actual = canonicalBridgePath(safe.dir, deps)
+    const existing = repos.find(r => !r.sshConnectionId && canonicalBridgePath(r.path, deps) === actual)
+    if (!existing) {
+      const add = await runCli(orcaBin, ['repo', 'add', ...local, '--path', safe.dir, '--kind', 'folder', '--json'])
+      const id = extractRepoId(parseJsonSafe(add.stdout))
+      if (!id) throw new Error(t('shadowProjectMissing'))
+      if (!previousIds.has(id)) createdId = id
+    }
+    if (createdId || exactRoot) {
+      const id = createdId ?? existing?.id
+      if (!id) throw new Error(t('shadowProjectMissing'))
+      let hidden = false
+      if (orca.host.has('project.setHidden')) {
+        try {
+          const { projects } = await orca.host.call('project.list', {})
+          const project = projects.find(p => (!p.hostId || p.hostId === LOCAL_HOST_ID) && (p.id === id || p.id === 'repo:' + id))
+          if (project) {
+            hidden = project.hidden === true || await hideLocalProject(orca, project.id)
+          }
+        } catch { /* 宿主接口不可用时使用本机命令检查隐藏结果。 */ }
       }
-    } catch {
-      // 回退至 CLI repo hide
+      if (!hidden) {
+        const response = await runCli(orcaBin, ['repo', 'hide', ...local, '--host', 'local', '--repo', 'id:' + id, '--json'])
+        const repo = JSON.parse(response.stdout).result?.repo
+        if (repo?.id !== id || !repo.hiddenAt) throw new Error(t('hideShadowFailed'))
+      }
     }
-  }
-
-  if (!hiddenOk) {
-    const selector = repoId ? `id:${repoId}` : `path:${safe.dir}`
-    try {
-      await runCli(orcaBin, ['repo', 'hide', ...environment, '--repo', selector, '--json'])
-    } catch {
-      if (exactRoot) return { ok: false, reason: t('hideShadowFailed'), workspaces }
+  } catch (err) {
+    let reason = createdId ? t('bridgeHideFailed', String(err)) : withDetail('registerFailed', err)
+    if (createdId) {
+      try {
+        await rollbackNewFolderRegistration(orcaBin, runCli, createdId, safe.dir, previousIds)
+      } catch (error) {
+        reason += ' ' + t('bridgeRollbackFailed', String(error))
+      }
     }
+    return { ok: false, reason, workspaces }
   }
 
   // 刷新 workspace.list，若宿主刚完成注册尚未立即可见则短暂重试一次
@@ -843,7 +906,7 @@ export async function bridgeLocalFolderWorkspace(
     ok: true,
     workspaceId: afterMatch.workspaceId,
     relativePath: afterMatch.relativePath,
-    bridged: true,
+    bridged: Boolean(createdId),
     bridgeDir: safe.dir,
     workspaces
   }

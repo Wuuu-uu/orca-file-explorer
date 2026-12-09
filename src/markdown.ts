@@ -1,5 +1,5 @@
 import { t, tableRowLabel } from './i18n.ts'
-import { previewRows, type TableSummary } from './tabular.ts'
+import { parseTableSummary, previewRows, type TableSummary } from './tabular.ts'
 
 export function escapeHtml(input: string): string {
   return input
@@ -37,9 +37,10 @@ export function formatJson(text: string, language: string): string {
   }
 }
 
-export function tablePreview(text: string, language: string, truncated = false, fullSummary?: TableSummary): string {
+export function tablePreviewParts(text: string, language: string, truncated = false, fullSummary?: TableSummary) {
   const { rows, summary } = previewRows(text, language, truncated)
-  const { dataRows, numericColumns } = fullSummary ?? summary
+  const checked = parseTableSummary(fullSummary)
+  const { dataRows, numericColumns } = checked ?? summary
   const numeric = new Set(numericColumns)
   const rowHtml = (row: string[], tag: 'td' | 'th') =>
     '<tr>' + row.map((cell, index) => {
@@ -49,7 +50,15 @@ export function tablePreview(text: string, language: string, truncated = false, 
   const [header, ...body] = rows
   const table = header ? '<table class="data-table"><thead>' + rowHtml(header, 'th') +
     '</thead><tbody>' + body.map(row => rowHtml(row, 'td')).join('') + '</tbody></table>' : ''
-  return '<div class="preview-banner">' + tableRowLabel(body.length, dataRows) + '</div>' + table
+  const label = checked?.partial || (truncated && !checked)
+    ? t('tableLowerBound', body.length, dataRows)
+    : tableRowLabel(body.length, dataRows)
+  return { label, table }
+}
+
+export function tablePreview(text: string, language: string, truncated = false, fullSummary?: TableSummary): string {
+  const { label, table } = tablePreviewParts(text, language, truncated, fullSummary)
+  return '<div class="preview-banner">' + escapeHtml(label) + '</div>' + table
 }
 
 function token(kind: string, raw: string): string {
@@ -246,44 +255,40 @@ export function highlightCode(code: string, language = 'text'): string {
   return out.join('')
 }
 
+function emphasis(text: string): string {
+  return escapeHtml(text)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+    .replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+}
+
 function renderInlineMarkdown(raw: string): string {
-  // 先保护行内代码，再做整体 HTML 转义，防止任意标签注入
-  const codeSpans: string[] = []
-  const withPlaceholders = raw.replace(/`([^`\n]+)`/g, (_m, inner: string) => {
-    const idx = codeSpans.length
-    codeSpans.push(`<code>${escapeHtml(inner)}</code>`)
-    return `\u0000CODE${idx}\u0000`
+  const tokens = /`([^`\n]+)`|(!?)\[([^\]]*)\]\(([^)\s]+)\)|(?:https?:\/\/|mailto:)[^\s<>]+/gi
+  const literals: string[] = []
+  // 单独保存代码和链接，强调标记可以包住整个链接，但不能改写网址或属性。
+  const text = raw.replaceAll('\0', '\uFFFD').replace(tokens, (token, code, image, label, destination) => {
+    let html: string
+    if (code !== undefined) html = '<code>' + escapeHtml(code) + '</code>'
+    else if (image) html = '<span class="md-img-placeholder">' + escapeHtml(t('imageLabel', label || t('untitled'))) + '</span>'
+    else if (destination) {
+      const href = sanitizeHref(destination)
+      const content = renderInlineMarkdown(label)
+      html = href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${content}</a>` : '<span>' + content + '</span>'
+    } else html = escapeHtml(token)
+    const index = literals.push(html) - 1
+    return '\0' + index + '\0'
   })
+  return emphasis(text).replace(/\0(\d+)\0/g, (_, index) => literals[Number(index)])
+}
 
-  let html = escapeHtml(withPlaceholders)
-
-  // 链接 [text](url)（禁止直接渲染远程图片，图片降级为安全文本标记）
-  html = html.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt: string) => {
-    return `<span class="md-img-placeholder">${t('imageLabel', alt || t('untitled'))}</span>`
-  })
-
-  html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label: string, rawHref: string) => {
-    const unescapedHref = rawHref
-      .replace(/&amp;/g, '&')
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-    const safe = sanitizeHref(unescapedHref)
-    if (!safe) {
-      return `<span>${label}</span>`
-    }
-    return `<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`
-  })
-
-  // 粗体、斜体、删除线
-  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-  html = html.replace(/__([^_]+)__/g, '<strong>$1</strong>')
-  html = html.replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
-  html = html.replace(/~~([^~]+)~~/g, '<del>$1</del>')
-
-  // 还原行内代码
-  html = html.replace(/\u0000CODE(\d+)\u0000/g, (_m, idxStr: string) => codeSpans[Number(idxStr)] ?? '')
-
-  return html
+export function buildMarkdownLink(absPath: string, name: string): string {
+  const windows = /^[a-z]:[\\/]/i.test(absPath)
+  const normalized = windows ? absPath.replaceAll('\\', '/') : absPath
+  const encoded = normalized.split('/').map((part, i) => windows && i === 0 ? part :
+    encodeURIComponent(part).replaceAll('(', '%28').replaceAll(')', '%29')).join('/')
+  const label = name.replace(/[\\[\]()]/g, '\\$&')
+  return `[${label}](file://${windows ? '/' : ''}${encoded})`
 }
 
 function isTableDivider(line: string): boolean {
@@ -322,7 +327,8 @@ function isFenceClose(line: string, fenceChar: '`' | '~', fenceLen: number): boo
 }
 
 /** 将 Markdown 文本安全渲染为 HTML（零外部依赖，彻底免疫 XSS，并保证每轮迭代严格推进防止死循环）。 */
-export function renderMarkdownSafe(markdown: string): string {
+export function renderMarkdownSafe(markdown: string, depth = 0): string {
+  if (depth >= 16) return '<p>' + escapeHtml(markdown).replaceAll('\n', '<br />') + '</p>'
   const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
   const blocks: string[] = []
   let i = 0
@@ -376,7 +382,7 @@ export function renderMarkdownSafe(markdown: string): string {
         quoteLines.push(lines[i].replace(/^\s*>\s?/, ''))
         i++
       }
-      blocks.push(`<blockquote>${renderMarkdownSafe(quoteLines.join('\n'))}</blockquote>`)
+      blocks.push(`<blockquote>${renderMarkdownSafe(quoteLines.join('\n'), depth + 1)}</blockquote>`)
       continue
     }
 

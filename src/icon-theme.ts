@@ -149,7 +149,17 @@ function compileTheme(raw: RawIconThemeJson): CompiledTheme {
   }
 }
 
-function readJsonFile<T>(filePath: string): T | null {
+function themePath(root: string, relative: string): string | null {
+  try {
+    const realRoot = fs.realpathSync(root)
+    const real = fs.realpathSync(path.resolve(realRoot, relative))
+    const child = path.relative(realRoot, real)
+    return child && child !== '..' && !child.startsWith('..' + path.sep) && !path.isAbsolute(child) ? real : null
+  } catch { return null }
+}
+
+function readJsonFile<T>(filePath: string | null): T | null {
+  if (!filePath) return null
   try {
     const text = fs.readFileSync(filePath, 'utf8')
     return JSON.parse(text) as T
@@ -171,13 +181,13 @@ function resolvePluginVersionDir(pluginDir: string): string | null {
     return pluginDir
   }
 
-  const currentFile = path.join(pluginDir, 'current')
-  if (fs.existsSync(currentFile)) {
+  const currentFile = themePath(pluginDir, 'current')
+  if (currentFile) {
     try {
       const hash = fs.readFileSync(currentFile, 'utf8').trim()
       if (hash && !hash.includes('/') && !hash.includes('\\') && hash !== '..') {
-        const versionDir = path.join(pluginDir, hash)
-        if (fs.existsSync(path.join(versionDir, 'orca-plugin.json'))) {
+        const versionDir = themePath(pluginDir, hash)
+        if (versionDir && themePath(versionDir, 'orca-plugin.json')) {
           return versionDir
         }
       }
@@ -295,7 +305,7 @@ export class IconThemeResolver {
     const versionDir = resolvePluginVersionDir(pluginDir)
     if (!versionDir) return false
 
-    const manifest = readJsonFile<PluginManifestLite>(path.join(versionDir, 'orca-plugin.json'))
+    const manifest = readJsonFile<PluginManifestLite>(themePath(versionDir, 'orca-plugin.json'))
     if (!manifest) return false
     const iconThemes = manifest.contributes?.iconThemes
     if (!Array.isArray(iconThemes) || iconThemes.length === 0) return false
@@ -319,8 +329,8 @@ export class IconThemeResolver {
     if (!lightPath && darkPath) lightPath = darkPath
     if (!darkPath) return false
 
-    const resolvedDark = this.safeResolveInside(versionDir, darkPath)
-    const resolvedLight = lightPath ? this.safeResolveInside(versionDir, lightPath) : null
+    const resolvedDark = themePath(versionDir, darkPath)
+    const resolvedLight = lightPath ? themePath(versionDir, lightPath) : null
     if (!resolvedDark) return false
 
     const darkRaw = readJsonFile<RawIconThemeJson>(resolvedDark)
@@ -339,15 +349,7 @@ export class IconThemeResolver {
     return true
   }
 
-  private safeResolveInside(rootDir: string, relPath: string): string | null {
-    if (!relPath || relPath.includes('\0')) return null
-    const rootResolved = path.resolve(rootDir)
-    const full = path.resolve(rootResolved, relPath)
-    if (full !== rootResolved && !full.startsWith(rootResolved + path.sep)) {
-      return null
-    }
-    return full
-  }
+
 
   private getTheme(variant: ThemeVariant): CompiledTheme | null {
     return variant === 'light' ? (this.lightTheme ?? this.darkTheme) : (this.darkTheme ?? this.lightTheme)
@@ -432,7 +434,7 @@ export class IconThemeResolver {
     }
 
     if (this.themeRoot && key.toLowerCase().endsWith('.svg')) {
-      const resolved = this.safeResolveInside(this.themeRoot, key)
+      const resolved = themePath(this.themeRoot, key)
       if (resolved) {
         try {
           const stat = fs.statSync(resolved)

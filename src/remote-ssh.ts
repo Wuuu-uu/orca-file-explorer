@@ -1,5 +1,5 @@
 import { isMessageKey, t } from './i18n.ts'
-import { numericCell, type TableSummary } from './tabular.ts'
+import { parseTableSummary } from './tabular.ts'
 // SSH 目录浏览、文件拉取与带版本检查的文本写入。请求参数通过 stdin JSON 传递。
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as fs from 'node:fs'
@@ -13,6 +13,8 @@ import {
   MAX_DIR_PAGE_LIMIT,
   MAX_INLINE_IMAGE_BYTES,
   MAX_TEXT_PREVIEW_BYTES,
+  MAX_TABLE_READ_BYTES,
+  tableExcerpt,
   MARKDOWN_EXTS,
   PDF_EXTS,
   TEXT_EXACT_NAMES,
@@ -42,7 +44,7 @@ const SSH_STARTUP_MS = 25_000
 const FRAME_PREFIX = 'ORCA_FILE_EXPLORER_JSON:'
 
 export const REMOTE_PYTHON_SCRIPT = `
-import base64, csv, errno, fcntl, fnmatch, hashlib, json, os, re, stat as stat_mod, sys, tempfile, time
+import base64, errno, fcntl, fnmatch, hashlib, json, os, re, stat as stat_mod, sys, tempfile, time
 
 def file_version(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
@@ -54,8 +56,9 @@ def file_meta(target, st):
 def handle_shadow(req, target):
     real = os.path.realpath(target)
     writing = req["action"] == "write_atomic"
-    if writing and (real != target or req.get("force", False) is not False):
-        return {"ok": False, "errorKey": "remotePathChanged"}
+    display = os.path.expanduser(req.get("displayPath", target))
+    if writing and (real != target or os.path.realpath(display) != real or req.get("force", False) is not False):
+        return {"ok": False, "conflict": True, "errorKey": "remotePathChanged"}
     if not stat_mod.S_ISREG(os.stat(real).st_mode):
         return {"ok": False, "errorKey": "regularOnly"}
     # O_NONBLOCK 防止读取时目标变成 FIFO 后一直等待。
@@ -66,15 +69,18 @@ def handle_shadow(req, target):
         st = os.fstat(fd)
         if not stat_mod.S_ISREG(st.st_mode):
             return {"ok": False, "errorKey": "regularOnly"}
+        if writing and st.st_nlink > 1:
+            return {"ok": False, "errorKey": "remoteHardLink"}
         if st.st_size > ${MAX_SHADOW_BYTES}:
             return {"ok": False, "errorKey": "shadowSizeLimit"}
         meta = file_meta(real, st)
-        if not writing and req.get("cached") == [real, meta["size"], meta["mtimeMs"]]:
-            return dict(meta, ok=True, isDir=False, isFile=True, unchanged=True)
+
         data = source.read(${MAX_SHADOW_BYTES} + 1)
         if len(data) != st.st_size or file_version(os.stat(real)) != file_version(st):
             return {"ok": False, "errorKey": "fileChanging"}
         digest = hashlib.sha256(data).hexdigest()
+        if not writing and req.get("cached") == [real, digest]:
+            return dict(meta, ok=True, isDir=False, isFile=True, unchanged=True)
         if not writing:
             return dict(meta, ok=True, isDir=False, isFile=True, sha256=digest,
                         dataBase64=base64.b64encode(data).decode("ascii"))
@@ -98,6 +104,8 @@ def handle_shadow(req, target):
                 os.fchmod(out.fileno(), meta["mode"])
                 os.fsync(out.fileno())
                 updated = file_meta(real, os.fstat(out.fileno()))
+            if os.path.realpath(display) != real:
+                return {"ok": False, "conflict": True, "errorKey": "remotePathChanged"}
             if file_version(os.stat(real)) != file_version(st):
                 return {"ok": False, "conflict": True, "errorKey": "remoteChanged"}
             if "commitBeforeMs" in req and time.monotonic() * 1000 >= req["commitBeforeMs"]:
@@ -120,7 +128,7 @@ def is_inside(child, parent):
 
 def natural_key(name):
     parts = re.split(r"(\\d+)", name.lower())
-    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts if p]
+    return [(0, int(p)) if p.isdecimal() else (1, p) for p in parts if p]
 
 def find_symlink_root(target_path, real_path, mounted_root, prefix):
     cur_base = "/"
@@ -310,31 +318,10 @@ def handle(req):
         else:
             with open(target, "rb") as f:
                 data = f.read(max_bytes)
-            table = {}
-            if mode == "text" and size > max_bytes and target.lower().endswith((".csv", ".tsv")):
-                csv.field_size_limit(sys.maxsize)
-                with open(target, encoding="utf-8-sig", errors="replace", newline="") as f:
-                    delim = "\\t" if target.lower().endswith(".tsv") else ","
-                    rows = csv.reader(f, delimiter=delim)
-                    next(rows, None)
-                    numeric = re.compile(r"${numericCell.source}")
-                    columns = {}
-                    data_rows = 0
-                    for row in rows:
-                        data_rows += 1
-                        for index, cell in enumerate(row):
-                            if columns.get(index) is False:
-                                continue
-                            value = cell.strip()
-                            if value:
-                                columns[index] = numeric.fullmatch(value) is not None
-                    table["tableSummary"] = {
-                        "dataRows": data_rows,
-                        "numericColumns": [index for index, is_numeric in columns.items() if is_numeric]
-                    }
+
             return {
                 "ok": True,
-                **table,
+
                 "path": target,
                 "isDir": False,
                 "size": size,
@@ -461,7 +448,7 @@ export function buildSshExecArgs(sshAlias: string): string[] {
   return [
     '-T', '-o', 'BatchMode=yes', '-o', `ConnectTimeout=${SSH_STARTUP_MS / 1000}`,
     '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
-    '-o', 'StrictHostKeyChecking=accept-new', '--', sshAlias, REMOTE_BOOTSTRAP
+    '--', sshAlias, REMOTE_BOOTSTRAP
   ]
 }
 
@@ -518,7 +505,8 @@ class PersistentSshSession {
     const id = ++this.nextId
     const writing = payload.action === 'write_atomic'
     if (writing && !this.isWarm()) return Promise.reject(new Error(t('sshNotReady')))
-    const deadline = writing ? { commitBeforeMs: performance.now() + this.serverOffsetMs + 1550 } : {}
+    const budget = typeof payload.writeBudgetMs === 'number' ? Math.min(1550, payload.writeBudgetMs) : 1550
+    const deadline = writing ? { commitBeforeMs: performance.now() + this.serverOffsetMs + budget } : {}
     const line = JSON.stringify({ ...payload, ...deadline, id }) + '\n'
     const executionMs = ['read_raw', 'read_shadow'].includes(String(payload.action)) ? this.options.rawMs : this.options.requestMs
     return new Promise((resolve, reject) => {
@@ -1532,7 +1520,8 @@ export async function readRemotePreviewPayload(
   const knownCodeLang = CODE_LANG_BY_EXT[ext] ?? (TEXT_EXACT_NAMES.has(lowerName) ? 'text' : undefined)
 
   const mode = isImage ? 'image' : isPdf ? 'stat' : 'text'
-  const maxBytes = isImage ? MAX_REMOTE_IMAGE_BYTES : MAX_TEXT_PREVIEW_BYTES
+  const isTable = knownCodeLang === 'csv' || knownCodeLang === 'tsv'
+  const maxBytes = isImage ? MAX_REMOTE_IMAGE_BYTES : isTable ? MAX_TABLE_READ_BYTES : MAX_TEXT_PREVIEW_BYTES
 
   const pool = options.pool ?? defaultPool
   const cached = isImage && !options.scaleImageOptions ? lastScaledImage.get(pool) : undefined
@@ -1546,7 +1535,7 @@ export async function readRemotePreviewPayload(
     mtimeMs?: number
     unchanged?: boolean
     imageVersion?: [number, string, string]
-    tableSummary?: TableSummary
+    tableSummary?: unknown
     truncated?: boolean
     tooLarge?: boolean
     dataBase64?: string
@@ -1579,8 +1568,7 @@ export async function readRemotePreviewPayload(
 
   const size = Number.isFinite(res.data.size) ? Number(res.data.size) : 0
   const mtimeMs = Number.isFinite(res.data.mtimeMs) ? Number(res.data.mtimeMs) : 0
-  const metaBase = { ...base, size, mtimeMs,
-    ...(res.data.tableSummary && { tableSummary: res.data.tableSummary }) }
+  const metaBase = { ...base, size, mtimeMs }
 
   if (res.data.isDir) {
     return {
@@ -1632,7 +1620,8 @@ export async function readRemotePreviewPayload(
         dataUri: `data:${mimeType};base64,${buf.toString('base64')}`
       }
     }
-    const scaled = await createScaledJpegDataUriFromBuffer(buf, ext, options.scaleImageOptions)
+    const scaled = await createScaledJpegDataUriFromBuffer(buf, ext, { ...options.scaleImageOptions, signal: options.signal })
+    options.signal?.throwIfAborted()
     if (scaled) {
       if (res.data.imageVersion && !options.scaleImageOptions) {
         lastScaledImage.set(pool, { alias: sshAlias, path: normPath, version: res.data.imageVersion, dataUri: scaled })
@@ -1662,6 +1651,14 @@ export async function readRemotePreviewPayload(
       mimeType: 'application/pdf',
       pdfThumbAvailable: false
     }
+  }
+
+  if (isTable) {
+    const bytes = Buffer.from((res.data.dataBase64 ?? '').slice(0, 4 * Math.ceil(maxBytes / 3)), 'base64').subarray(0, maxBytes)
+    const preview = tableExcerpt(bytes, size, knownCodeLang)
+    const reported = parseTableSummary(res.data.tableSummary)
+    return { ...metaBase, kind: 'code', language: knownCodeLang, ...preview,
+      ...(reported && size <= maxBytes && { tableSummary: reported }) }
   }
 
   // 3. Markdown / HTML / 代码 / 纯文本

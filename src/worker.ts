@@ -12,6 +12,7 @@ import type { Disposable, OrcaWorkerApi, PanelRequestContext } from 'orca/worker
 import {
   DEFAULT_EXCLUDE_PATTERNS,
   createFsEntry,
+  isMountedParent,
   listDirectory,
   matchWorkspaceForHost,
   moveToTrashSafe,
@@ -87,6 +88,7 @@ interface StoredRootRecord {
 
 let activeShadows: RemoteShadows | null = null
 let activePool: ShadowPool | null = null
+let activeShutdown: (() => Promise<unknown>) | null = null
 
 let activeQuickLook: QuickLookManager | null = null
 let activeRemoteQlCache: RemoteQuickLookCache | null = null
@@ -238,8 +240,8 @@ function hydrateRoots(
 
     if (isRemote) {
       const hostInfo = sshMap.get(rec.hostId)
-      const label = rec.hostLabel || hostInfo?.name || rec.hostId.replace(/^ssh:/, '')
-      const target = rec.sshTarget || hostInfo?.name
+      const label = hostInfo?.name || rec.hostLabel || rec.hostId.replace(/^ssh:/, '')
+      const target = hostInfo?.name
       if (label) root.hostLabel = label
       if (target) root.sshTarget = target
     }
@@ -263,7 +265,19 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   let cachedSshHosts: SshHostInfo[] = []
   const shadows = new RemoteShadows(deps.shadowRoot)
   activeShadows = shadows
+  const lifetime = new AbortController()
+  let disposed = false
   let panelMounted = false
+  const pending = new Set<Promise<unknown>>()
+  function track<T>(work: Promise<T>): Promise<T> {
+    pending.add(work)
+    return work.finally(() => pending.delete(work))
+  }
+  activeShutdown = () => {
+    disposed = true
+    lifetime.abort()
+    return Promise.allSettled([...pending])
+  }
   let lastVariant: ThemeVariant = 'dark'
   let panelLocale: string | undefined
   let cachedSettings: ExplorerSettings = {
@@ -285,11 +299,11 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     ) => PluginRequestOutput<K> | Promise<PluginRequestOutput<K>>
   ): void {
     activeDisposables.push(
-      orca.panels.handle(name, async (input, context) => {
-        await settingsReady
-        const output = await handler(input, context)
-        return stripUndefinedDeep(output)
-      })
+      orca.panels.handle(name, (input, context) => track(settingsReady.then(async () => {
+        lifetime.signal.throwIfAborted()
+        const signal = AbortSignal.any([context.signal, lifetime.signal])
+        return stripUndefinedDeep(await handler(input, { ...context, signal }))
+      })))
     )
   }
 
@@ -298,7 +312,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     payload: PluginPanelEvents[K],
     options?: { panel?: string }
   ): void {
-    orca.panels.post(event, stripUndefinedDeep(payload), options)
+    if (!disposed) orca.panels.post(event, stripUndefinedDeep(payload), options)
   }
 
   const iconResolver = deps.iconResolver ?? new IconThemeResolver()
@@ -339,13 +353,13 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   refreshSettings()
 
   function notify(title: string, body: string): void {
-    void orca.host.call('notifications.show', { title: `File Explorer · ${title}`, body }).catch(() => {})
+    if (!disposed) void orca.host.call('notifications.show', { title: `File Explorer · ${title}`, body }).catch(() => {})
   }
 
   activeDisposables.push(orca.hooks.on('editor.save.before', (event) => {
     const file = shadows.resolveEvent(event)
     if (!file) return
-    return settingsReady.then(() => shadows.save(file, event.text, pool, (record) => {
+    return track(settingsReady.then(() => shadows.save(file, event.text, pool, (record) => {
       notify(t('syncSuccess'), record.hostLabel + ':' + record.remoteDisplayPath)
       try {
         forgetPreview(pool, record.sshAlias, record.remoteDisplayPath)
@@ -354,6 +368,12 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
       } catch (error) {
         console.warn(t('previewCacheFailed'), error)
       }
+    }, async record => {
+      const hosts = await refreshSshHosts(true)
+      const ids = record.hostId ? [record.hostId] : (await loadStoredRoots(orca))
+        .filter(root => root.sshTarget === record.sshAlias).map(root => root.hostId)
+      const matches = hosts.filter(host => host.name === record.sshAlias && ids.includes(host.hostId))
+      return !disposed && matches.length === 1 && validateSshAlias(matches[0].name).ok
     })).then((decision) => {
       if (decision) notify(t('syncNotice'), decision.deny)
       return decision
@@ -361,7 +381,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
       const deny = t('syncUnknown', String(error))
       notify(t('syncNotice'), deny)
       return { deny }
-    })
+    }))
   }))
 
   const quickLook = deps.createQuickLook
@@ -377,7 +397,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   activeQuickLook = quickLook
 
   async function refreshSshHosts(force = false): Promise<SshHostInfo[]> {
-    cachedSshHosts = await sshRegistry.getHosts(force)
+    cachedSshHosts = await track(sshRegistry.getHosts(force))
     return cachedSshHosts
   }
 
@@ -456,41 +476,14 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     postPanel('explorer.workspaces.updated', { changed: true })
   }
 
-  async function resolveSshTarget(
-    hostId: string,
-    explicitTarget?: string
-  ): Promise<{ ok: true; sshTarget: string; hostLabel: string } | { ok: false; error: string }> {
-    let rawTarget = ''
-    let hostLabel = ''
-    if (explicitTarget && explicitTarget.trim()) {
-      rawTarget = explicitTarget.trim()
-      const known = cachedSshHosts.find((h) => h.hostId === hostId)
-      hostLabel = known?.name || rawTarget
-    } else {
-      const stored = await loadStoredRoots(orca)
-      const fromRoot = stored.find((r) => r.hostId === hostId && r.sshTarget)
-      if (fromRoot?.sshTarget) {
-        rawTarget = fromRoot.sshTarget
-        hostLabel = fromRoot.hostLabel || fromRoot.sshTarget
-      } else {
-        const hostInfo =
-          cachedSshHosts.find((host) => host.hostId === hostId) ??
-          (await refreshSshHosts()).find((host) => host.hostId === hostId)
-        if (hostInfo) {
-          rawTarget = hostInfo.name
-          hostLabel = hostInfo.name
-        }
-      }
-    }
-
-    if (!rawTarget) {
-      return { ok: false, error: t('sshHostMissing') }
-    }
-    const validated = validateSshAlias(rawTarget)
-    if (!validated.ok) {
-      return { ok: false, error: validated.error }
-    }
-    return { ok: true, sshTarget: validated.alias, hostLabel: hostLabel || validated.alias }
+  async function resolveSshTarget(hostId: string): Promise<
+    { ok: true; sshTarget: string; hostLabel: string } | { ok: false; error: string }
+  > {
+    const host = (await refreshSshHosts(true)).find(item => item.hostId === hostId)
+    if (disposed || !host) return { ok: false, error: t('sshHostMissing') }
+    const validated = validateSshAlias(host.name)
+    if (!validated.ok) return validated
+    return { ok: true, sshTarget: validated.alias, hostLabel: host.name }
   }
 
   async function mountRootRecord(
@@ -519,7 +512,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   for (const eventName of ['workspace.changed', 'workspace.created', 'workspace.removed'] as const) {
     activeDisposables.push(
       orca.events.on(eventName, () => {
-        void broadcastRootsUpdate()
+        void track(broadcastRootsUpdate()).catch(() => {})
       })
     )
   }
@@ -534,17 +527,24 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   // 1. 初始化状态
   handlePanel('explorer.init', async ({ variant, systemLocale }) => {
     if (systemLocale) panelLocale = systemLocale
-    void discoverInBackground().catch(() => {})
+    void track(discoverInBackground()).catch(() => {})
     lastVariant = variant
     const [, storedRoots, expandedPaths] = await Promise.all([
       refreshSettings(),
       loadStoredRoots(orca),
       loadExpandedPaths(orca)
     ])
+
     if (!panelMounted) {
       panelMounted = true
-      for (const root of storedRoots) {
-        if (isRemoteHostId(root.hostId) && root.sshTarget) pool.warmup?.(root.sshTarget)
+      const mountedHosts = new Set(storedRoots.filter(root => isRemoteHostId(root.hostId)).map(root => root.hostId))
+      if (mountedHosts.size) {
+        void track(refreshSshHosts(true).then(hosts => {
+          if (disposed) return
+          for (const host of hosts) {
+            if (mountedHosts.has(host.hostId) && validateSshAlias(host.name).ok) pool.warmup?.(host.name)
+          }
+        })).catch(() => {})
       }
     }
     const workspaces = await refreshWorkspaces()
@@ -593,7 +593,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
         error: picked.error ?? t('selectionMissing')
       }
     }
-    const checked = await resolveExistingDirectory(picked.path)
+    const checked = await resolveExistingDirectory(picked.path, 'picker')
     if (signal?.aborted) {
       const stored = await loadStoredRoots(orca)
       return {
@@ -622,12 +622,12 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   })
 
   // 4. 手动添加本地或 SSH 远端目录路径
-  handlePanel('explorer.roots.addPath', async ({ rawPath, variant, hostId, hostLabel, sshTarget }, context) => {
+  handlePanel('explorer.roots.addPath', async ({ rawPath, variant, hostId }, context) => {
     lastVariant = variant
     const effectiveHostId = normalizeHostId(hostId)
 
     if (isRemoteHostId(effectiveHostId)) {
-      const resolvedHost = await resolveSshTarget(effectiveHostId, sshTarget)
+      const resolvedHost = await resolveSshTarget(effectiveHostId)
       if (!resolvedHost.ok) {
         const stored = await loadStoredRoots(orca)
         return {
@@ -666,12 +666,13 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
         finalRemotePath = checked.path
       }
 
+      context.signal.throwIfAborted()
       pool.warmup?.(resolvedHost.sshTarget)
       const mounted = await mountRootRecord(
         {
           rootKey: makeRootKey(effectiveHostId, finalRemotePath),
           hostId: effectiveHostId,
-          hostLabel: hostLabel?.trim() || resolvedHost.hostLabel,
+          hostLabel: resolvedHost.hostLabel,
           sshTarget: resolvedHost.sshTarget,
           path: finalRemotePath,
           pinned: false
@@ -704,7 +705,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
 
   // 5. 移除挂载（仅移出列表，绝不删除本地或远端磁盘文件）
   handlePanel('explorer.roots.remove', async ({ path: rootPath, rootKey }) => {
-    const targetKey = rootKey?.trim() || (rootPath ? path.resolve(rootPath) : '')
+    const targetKey = rootKey || (rootPath ? path.resolve(rootPath) : '')
     return serializeRootsWrite(async () => {
       const stored = (await loadStoredRoots(orca)).filter((r) => r.rootKey !== targetKey)
       await saveStoredRoots(orca, stored)
@@ -716,7 +717,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
 
   // 6. 排序与置顶
   handlePanel('explorer.roots.reorder', async ({ path: rootPath, rootKey, action }) => {
-    const targetKey = rootKey?.trim() || (rootPath ? path.resolve(rootPath) : '')
+    const targetKey = rootKey || (rootPath ? path.resolve(rootPath) : '')
     return serializeRootsWrite(async () => {
       let stored = await loadStoredRoots(orca)
       const idx = stored.findIndex((r) => r.rootKey === targetKey)
@@ -919,14 +920,14 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   })
 
   // 10. 一级目录懒加载（本地 + SSH 远端只读，支持真实 offset + 字节预算分页）
-  handlePanel('explorer.dir.list', async ({ path: dirPath, variant, showHidden, limit, offset, hostId, rootKey, sshTarget }, context) => {
+  handlePanel('explorer.dir.list', async ({ path: dirPath, variant, showHidden, limit, offset, hostId, rootKey }, context) => {
     lastVariant = variant
     const effectiveHostId = normalizeHostId(hostId)
     const excludePatterns = parseExcludePatterns(cachedSettings.excludePatterns)
 
     if (isRemoteHostId(effectiveHostId)) {
       const effectiveRootKey = rootKey || makeRootKey(effectiveHostId, normalizePosixPath(dirPath))
-      const resolvedHost = await resolveSshTarget(effectiveHostId, sshTarget)
+      const resolvedHost = await resolveSshTarget(effectiveHostId)
       if (!resolvedHost.ok) {
         const safeOffset = Math.max(0, Math.floor(offset ?? 0))
         return {
@@ -989,12 +990,12 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   })
 
   // 13. 面板内嵌预览（支持本地文件与 SSH 远端只读拉取）
-  handlePanel('explorer.preview', async ({ path: targetPath, variant, hostId, sshTarget, hostLabel }, context): Promise<PreviewPayload> => {
+  handlePanel('explorer.preview', async ({ path: targetPath, variant, hostId, hostLabel }, context): Promise<PreviewPayload> => {
     lastVariant = variant
     const effectiveHostId = normalizeHostId(hostId)
 
     if (isRemoteHostId(effectiveHostId)) {
-      const resolvedHost = await resolveSshTarget(effectiveHostId, sshTarget)
+      const resolvedHost = await resolveSshTarget(effectiveHostId)
       if (!resolvedHost.ok) {
         const norm = normalizePosixPath(targetPath)
         const name = path.posix.basename(norm) || norm
@@ -1013,7 +1014,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
         }
       }
       return readRemotePreviewPayload(resolvedHost.sshTarget, effectiveHostId, targetPath, {
-        hostLabel: hostLabel || resolvedHost.hostLabel,
+        hostLabel: resolvedHost.hostLabel,
         variant,
         iconResolver,
         workspaces: cachedWorkspaces,
@@ -1022,6 +1023,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     }
 
     return readPreviewPayload(targetPath, {
+      signal: context.signal,
       variant,
       iconResolver,
       workspaces: cachedWorkspaces
@@ -1029,7 +1031,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   })
 
   // 14. macOS Quick Look 开关（带最新操作序号防乱序、远端 stat 缓存一致性校验；非 macOS 返回 action: 'unsupported'）
-  handlePanel('explorer.quicklook.toggle', async ({ path: targetPath, hostId, sshTarget, size }, context): Promise<QuickLookResult> => {
+  handlePanel('explorer.quicklook.toggle', async ({ path: targetPath, hostId, size }, context): Promise<QuickLookResult> => {
     const opSeq = ++qlOpSeq
     const effectiveHostId = normalizeHostId(hostId)
     if (!isRemoteHostId(effectiveHostId)) {
@@ -1051,8 +1053,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
       return quickLook.toggle('', logicalKey)
     }
 
-    const resolvedHost = await resolveSshTarget(effectiveHostId, sshTarget)
-    if (opSeq !== qlOpSeq) {
+    const resolvedHost = await resolveSshTarget(effectiveHostId)
+    if (disposed || context.signal.aborted || opSeq !== qlOpSeq) {
       return { activePath: quickLook.getActivePath(), action: 'cancelled' }
     }
     if (!resolvedHost.ok) {
@@ -1075,7 +1077,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     const liveStat = await statRemoteFile(resolvedHost.sshTarget, normPath, {
       pool, signal: context.signal
     })
-    if (opSeq !== qlOpSeq) {
+    if (disposed || context.signal.aborted || opSeq !== qlOpSeq) {
       return { activePath: quickLook.getActivePath(), action: 'cancelled' }
     }
     if (liveStat.ok) {
@@ -1103,7 +1105,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
         liveStat.mtimeMs
       )
       if (cachedPath) {
-        if (opSeq !== qlOpSeq) {
+        if (disposed || context.signal.aborted || opSeq !== qlOpSeq) {
           return { activePath: quickLook.getActivePath(), action: 'cancelled' }
         }
         return quickLook.toggle(cachedPath, logicalKey)
@@ -1114,7 +1116,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
       maxBytes: MAX_REMOTE_QUICKLOOK_BYTES,
       pool, signal: context.signal
     })
-    if (opSeq !== qlOpSeq) {
+    if (disposed || context.signal.aborted || opSeq !== qlOpSeq) {
       return { activePath: quickLook.getActivePath(), action: 'cancelled' }
     }
     if (!fetched.ok) {
@@ -1131,9 +1133,9 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
         normPath,
         fetched.size,
         fetched.mtimeMs,
-        fetched.data
+        fetched.data, context.signal
       )
-      if (opSeq !== qlOpSeq) {
+      if (disposed || context.signal.aborted || opSeq !== qlOpSeq) {
         return { activePath: quickLook.getActivePath(), action: 'cancelled' }
       }
       return quickLook.toggle(cachedFile, logicalKey)
@@ -1152,16 +1154,19 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   })
 
   // 15. 在 Orca 原生主标签页打开文件（单调递增 openOpSeq 防并发乱序覆盖）
-  handlePanel('explorer.open.orca', async ({ path: targetPath, hostId, sshTarget }, context) => {
+  handlePanel('explorer.open.orca', async ({ path: targetPath, hostId }, context) => {
     const opSeq = ++openOpSeq
     const isStale = () => opSeq !== openOpSeq || context.signal.aborted
     const effectiveHostId = normalizeHostId(hostId)
 
     if (isRemoteHostId(effectiveHostId)) {
       try {
-        const host = await resolveSshTarget(effectiveHostId, sshTarget)
+        const host = await resolveSshTarget(effectiveHostId)
         if (!host.ok) throw new Error(host.error)
-        const file = await shadows.pull(pool, host.sshTarget, host.hostLabel, targetPath, context.signal)
+        let keptDraft = false
+        const file = await shadows.pull(pool, host.sshTarget, host.hostLabel, targetPath, {
+          signal: context.signal, hostId: effectiveHostId, onDraft: () => { keptDraft = true }
+        })
         if (isStale()) return { opened: false, stale: true }
         let bridged = false
         if (!shadowWorkspace) {
@@ -1179,6 +1184,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
         await orca.host.call('workspace.open', { workspaceId })
         if (isStale()) return { opened: false, stale: true }
         await orca.host.call('editor.open', { workspaceId, path: path.relative(shadows.root, file).split(path.sep).join('/') })
+        if (keptDraft) notify(t('syncNotice'), t('draftKept', platform === 'darwin' ? 'Cmd+S' : 'Ctrl+S'))
         return { opened: true, bridged }
       } catch (error) {
         if (isStale()) return { opened: false, stale: true }
@@ -1229,10 +1235,15 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     return revealFinder(path.resolve(targetPath))
   })
 
+  async function mountedLocalPaths() {
+    return (await loadStoredRoots(orca)).filter(root => root.hostId === LOCAL_HOST_ID).map(root => root.path)
+  }
+
   // 17. 新建 / 重命名 / 移到废纸篓（仅限本地文件）
   handlePanel('explorer.fs.create', async ({ parentDir, name, isDir, variant, rootKey }) => {
     lastVariant = variant
     return createFsEntry(parentDir, name, isDir, {
+      mountedRoots: await mountedLocalPaths(),
       variant,
       iconResolver,
       workspaces: cachedWorkspaces,
@@ -1243,6 +1254,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   handlePanel('explorer.fs.rename', async ({ targetPath, newName, variant, rootKey }) => {
     lastVariant = variant
     return renameFsEntry(targetPath, newName, {
+      mountedRoots: await mountedLocalPaths(),
       variant,
       iconResolver,
       workspaces: cachedWorkspaces,
@@ -1252,6 +1264,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
 
   handlePanel('explorer.fs.trash', async ({ targetPath }) => {
     const resolved = path.resolve(targetPath)
+    if (!isMountedParent(path.dirname(resolved), await mountedLocalPaths())) return { ok: false, error: t('outsideMount') }
     if (quickLook.getActivePath() === resolved) {
       qlOpSeq++
       quickLook.close()
@@ -1265,13 +1278,15 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 export async function deactivate(): Promise<void> {
+  const drained = activeShutdown?.()
+  activeShutdown = null
   const closing = activePool?.disposeAll?.()
   const shadows = activeShadows
   activeShadows = null
   activePool = null
-  activeQuickLook?.dispose()
+  const previewsClosed = activeQuickLook?.dispose()
   activeQuickLook = null
-  activeRemoteQlCache?.cleanup()
+  const cache = activeRemoteQlCache
   activeRemoteQlCache = null
   for (const d of activeDisposables) {
     try {
@@ -1281,6 +1296,7 @@ export async function deactivate(): Promise<void> {
     }
   }
   activeDisposables = []
-  await closing
+  await Promise.all([drained, closing, previewsClosed])
+  cache?.cleanup()
   await shadows?.prune()
 }

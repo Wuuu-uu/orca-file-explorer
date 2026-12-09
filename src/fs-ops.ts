@@ -7,6 +7,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { tableParser } from './tabular.ts'
+import { buildMarkdownLink } from './markdown.ts'
 import { IconThemeResolver, sanitizeSvgToDataUri } from './icon-theme.ts'
 import {
   LOCAL_HOST_ID,
@@ -31,6 +32,18 @@ export const MAX_DIR_RESPONSE_BYTES = 512 * 1024
 const DEFAULT_SEARCH_LIMIT = 150
 const MAX_SEARCH_NODES = 8000
 export const MAX_TEXT_PREVIEW_BYTES = 256 * 1024
+export const MAX_TABLE_READ_BYTES = 2 * 1024 * 1024
+
+export function tableExcerpt(bytes: Buffer, size: number, language: string) {
+  const truncated = size > MAX_TEXT_PREVIEW_BYTES
+  const partial = size > bytes.length
+  const text = bytes.subarray(0, MAX_TEXT_PREVIEW_BYTES).toString('utf8')
+  if (!truncated) return { text, truncated }
+  const { parser, summary } = tableParser(language)
+  parser.write(bytes.toString('utf8'))
+  if (!partial) parser.end()
+  return { text, truncated, tableSummary: { ...summary(), ...(partial && { partial: true }) } }
+}
 export const MAX_IMAGE_SOURCE_BYTES = 12 * 1024 * 1024
 /** Orca panels.handle 单次响应上限 1 MiB，base64 膨胀约 1.33 倍，原始图限 640 KiB。 */
 export const MAX_INLINE_IMAGE_BYTES = 640 * 1024
@@ -179,9 +192,9 @@ export function expandUserPath(rawPath: string): string {
 
 /** 校验并规范化绝对目录路径。 */
 export async function resolveExistingDirectory(
-  rawPath: string
+  rawPath: string, source: 'input' | 'picker' = 'input'
 ): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
-  const expanded = expandUserPath(rawPath)
+  const expanded = source === 'picker' ? rawPath : expandUserPath(rawPath)
   if (!expanded || expanded.includes('\0')) {
     return { ok: false, error: t('enterLocalDir') }
   }
@@ -201,10 +214,14 @@ export async function resolveExistingDirectory(
 }
 
 /** 校验新建或重命名时的单个文件/文件夹名称，严格防御路径穿越。 */
-export function validateEntryName(name: string): { ok: true; name: string } | { ok: false; error: string } {
+export function validateEntryName(name: string, platform = process.platform): { ok: true; name: string } | { ok: false; error: string } {
   const trimmed = name.trim()
   if (!trimmed) {
     return { ok: false, error: t('emptyName') }
+  }
+  if (platform === 'win32' && (/[<>:"|?*]/.test(name) || /[. ]$/.test(name) ||
+    /^(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?:\.|$)/i.test(trimmed))) {
+    return { ok: false, error: t('nameCharacters') }
   }
   if (trimmed === '.' || trimmed === '..') {
     return { ok: false, error: t('dotName') }
@@ -681,6 +698,18 @@ export async function searchInRoots(
   return { matches, truncated }
 }
 
+export function isMountedParent(parent: string, roots: readonly string[]): boolean {
+  if (!path.isAbsolute(parent) || !roots.some(root => isPathInside(parent, root))) return false
+  try {
+    const actual = fs.realpathSync(parent)
+    return roots.some(root => {
+      try { return isPathInside(actual, fs.realpathSync(root)) } catch { return false }
+    })
+  } catch {
+    return false
+  }
+}
+
 /** 在指定父目录内安全新建文件或文件夹。 */
 export async function createFsEntry(
   parentDir: string,
@@ -691,12 +720,14 @@ export async function createFsEntry(
     iconResolver: IconThemeResolver
     workspaces: readonly WorkspaceInfo[]
     rootKey?: string
+    mountedRoots?: readonly string[]
   }
 ): Promise<{ ok: boolean; entry?: TreeEntry; error?: string }> {
   const validName = validateEntryName(rawName)
   if (!validName.ok) return { ok: false, error: validName.error }
 
   const resolvedParent = path.resolve(parentDir)
+  if (options.mountedRoots && !isMountedParent(parentDir, options.mountedRoots)) return { ok: false, error: t('outsideMount') }
   const target = path.resolve(resolvedParent, validName.name)
   if (!isPathInside(target, resolvedParent) || target === resolvedParent) {
     return { ok: false, error: t('outsideFolder') }
@@ -760,6 +791,7 @@ export async function renameFsEntry(
     iconResolver: IconThemeResolver
     workspaces: readonly WorkspaceInfo[]
     rootKey?: string
+    mountedRoots?: readonly string[]
     lstatImpl?: RenameLstatFn
     renameImpl?: (oldPath: string, newPath: string) => Promise<void>
   }
@@ -769,6 +801,9 @@ export async function renameFsEntry(
   if (!validName.ok) return { ok: false, oldPath: resolvedOld, error: validName.error }
 
   const parentDir = path.dirname(resolvedOld)
+  if (options.mountedRoots && !isMountedParent(parentDir, options.mountedRoots)) {
+    return { ok: false, oldPath: resolvedOld, error: t('outsideMount') }
+  }
   const resolvedNew = path.resolve(parentDir, validName.name)
   if (!isPathInside(resolvedNew, parentDir) || resolvedNew === parentDir) {
     return { ok: false, oldPath: resolvedOld, error: t('outsideParent') }
@@ -978,8 +1013,9 @@ export async function moveToTrashSafe(
     options.execFileImpl ??
     ((file, args, opts) => execFileAsync(file, args, { ...opts, encoding: 'utf8' }))
 
+  let item: fs.Stats
   try {
-    await fsp.lstat(resolved)
+    item = await fsp.lstat(resolved)
   } catch {
     return { ok: false, error: t('itemMissing') }
   }
@@ -988,7 +1024,7 @@ export async function moveToTrashSafe(
   if (!options.fallbackTrashDir) {
     if (platform === 'darwin') {
       const useFinder = options.useFinder ?? true
-      if (useFinder) {
+      if (useFinder && !item.isSymbolicLink()) {
         try {
           await execImpl(
             'osascript',
@@ -1058,19 +1094,8 @@ export async function moveToTrashSafe(
 /** 编码本地绝对路径为标准 file:// Markdown 链接（兼容 macOS/Linux 与 Windows 路径）。 */
 export function buildMarkdownFileLink(absPath: string, displayName?: string): string {
   const isWinDrive = /^[a-zA-Z]:[\\/]/.test(absPath)
-  const normalized = isWinDrive ? absPath.replace(/\\/g, '/') : absPath
-  const name =
-    displayName ??
-    (isWinDrive ? path.win32.basename(absPath) : path.basename(absPath)) ??
-    absPath
-  const segments = normalized.split('/').map((seg, idx) => {
-    if (isWinDrive && idx === 0 && /^[a-zA-Z]:$/.test(seg)) {
-      return seg
-    }
-    return encodeURIComponent(seg)
-  })
-  const fileUrl = isWinDrive ? `file:///${segments.join('/')}` : `file://${segments.join('/')}`
-  return `[${name}](${fileUrl})`
+  const name = displayName ?? (isWinDrive ? path.win32.basename(absPath) : path.basename(absPath))
+  return buildMarkdownLink(absPath, name)
 }
 
 export function isLikelyTextBuffer(buf: Buffer): boolean {
@@ -1088,10 +1113,11 @@ export function isLikelyTextBuffer(buf: Buffer): boolean {
 export type ScaleImageExecFn = (
   file: string,
   args: string[],
-  options?: { timeout?: number }
+  options?: { timeout?: number; signal?: AbortSignal }
 ) => Promise<{ stdout: string; stderr: string }>
 
 export interface ScaleImageOptions {
+  signal?: AbortSignal
   platform?: NodeJS.Platform
   maxBytes?: number
   execFileImpl?: ScaleImageExecFn
@@ -1133,7 +1159,7 @@ export async function createScaledJpegDataUri(
             '--out',
             outPath
           ],
-          { timeout: 8_000 }
+          { timeout: 8_000, signal: options.signal }
         )
         const buf = await fsp.readFile(outPath)
         if (buf.length > 0 && buf.length <= maxBytes) {
@@ -1205,13 +1231,14 @@ export async function createScaledJpegDataUri(
         const outPath = path.join(tmpDir, `${runner.bin}-${i}.jpg`)
         try {
           await execImpl(runner.bin, runner.buildArgs(profile.maxEdge, profile.quality, outPath), {
-            timeout: 8_000
+            timeout: 8_000, signal: options.signal
           })
           const buf = await fsp.readFile(outPath)
           if (buf.length > 0 && buf.length <= maxBytes) {
             return `data:image/jpeg;base64,${buf.toString('base64')}`
           }
         } catch (err) {
+          options.signal?.throwIfAborted()
           if (isExecNotFound(err)) {
             runnerMissing = true
             break
@@ -1238,7 +1265,7 @@ export async function createScaledJpegDataUriFromBuffer(
   const safeExt = /^\.[a-z0-9]{1,8}$/i.test(ext) ? ext : '.png'
   const srcPath = path.join(tmpDir, `source${safeExt}`)
   try {
-    await fsp.writeFile(srcPath, raw)
+    await fsp.writeFile(srcPath, raw, { signal: options.signal })
     return await createScaledJpegDataUri(srcPath, options)
   } catch {
     return null
@@ -1247,11 +1274,11 @@ export async function createScaledJpegDataUriFromBuffer(
   }
 }
 
-async function createPdfThumbnailDataUri(absPath: string): Promise<string | null> {
+async function createPdfThumbnailDataUri(absPath: string, signal?: AbortSignal): Promise<string | null> {
   if (process.platform !== 'darwin') return null
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'orca-file-explorer-pdf-'))
   try {
-    await execFileAsync('qlmanage', ['-t', '-s', '800', '-o', tmpDir, absPath], { timeout: 6_000 })
+    await execFileAsync('qlmanage', ['-t', '-s', '800', '-o', tmpDir, absPath], { timeout: 6_000, signal })
     const files = await fsp.readdir(tmpDir)
     const pngName = files.find((f) => f.toLowerCase().endsWith('.png'))
     if (!pngName) return null
@@ -1260,7 +1287,7 @@ async function createPdfThumbnailDataUri(absPath: string): Promise<string | null
     if (buf.length <= MAX_INLINE_IMAGE_BYTES) {
       return `data:image/png;base64,${buf.toString('base64')}`
     }
-    return await createScaledJpegDataUri(pngPath)
+    return await createScaledJpegDataUri(pngPath, { signal })
   } catch {
     return null
   } finally {
@@ -1275,8 +1302,10 @@ export async function readPreviewPayload(
     variant: ThemeVariant
     iconResolver: IconThemeResolver
     workspaces: readonly WorkspaceInfo[]
+    signal?: AbortSignal
   }
 ): Promise<PreviewPayload> {
+  options.signal?.throwIfAborted()
   const resolved = path.resolve(targetPath)
   const name = path.basename(resolved) || resolved
   const iconKey = options.iconResolver.resolveFileIconKey(name, options.variant)
@@ -1355,7 +1384,7 @@ export async function readPreviewPayload(
           tooLargeReason: t('largeSvg')
         }
       }
-      const rawSvg = await fsp.readFile(resolved, 'utf8')
+      const rawSvg = await fsp.readFile(resolved, { encoding: 'utf8', signal: options.signal })
       return {
         ...base,
         kind: 'image',
@@ -1365,7 +1394,7 @@ export async function readPreviewPayload(
     }
 
     if (stat.size <= MAX_INLINE_IMAGE_BYTES) {
-      const buf = await fsp.readFile(resolved)
+      const buf = await fsp.readFile(resolved, { signal: options.signal })
       return {
         ...base,
         kind: 'image',
@@ -1375,7 +1404,7 @@ export async function readPreviewPayload(
     }
 
     // 超出单次 IPC 安全体积但 ≤ 8 MiB 时，自动生成高质量缩略预览图避免 IPC too_large
-    const scaled = await createScaledJpegDataUri(resolved)
+    const scaled = await createScaledJpegDataUri(resolved, { signal: options.signal })
     if (scaled) {
       return {
         ...base,
@@ -1397,7 +1426,7 @@ export async function readPreviewPayload(
 
   // 2. PDF 预览（首页缩略图 + Orca 原生打开 / Quick Look / 系统打开）
   if (PDF_EXTS.has(ext)) {
-    const thumb = stat.size <= 64 * 1024 * 1024 ? await createPdfThumbnailDataUri(resolved) : null
+    const thumb = stat.size <= 64 * 1024 * 1024 ? await createPdfThumbnailDataUri(resolved, options.signal) : null
     const payload: PreviewPayload = {
       ...base,
       kind: 'pdf',
@@ -1415,6 +1444,17 @@ export async function readPreviewPayload(
   const isHtml = HTML_EXTS.has(ext)
   const knownCodeLang = CODE_LANG_BY_EXT[ext] ?? (TEXT_EXACT_NAMES.has(lowerName) ? 'text' : undefined)
 
+  if (knownCodeLang === 'csv' || knownCodeLang === 'tsv') {
+    const chunks: Buffer[] = []
+    if (stat.size) {
+      const stream = fs.createReadStream(resolved, {
+        end: Math.min(stat.size, MAX_TABLE_READ_BYTES) - 1, signal: options.signal
+      })
+      for await (const chunk of stream) chunks.push(chunk)
+    }
+    options.signal?.throwIfAborted()
+    return { ...base, kind: 'code', language: knownCodeLang, ...tableExcerpt(Buffer.concat(chunks), stat.size, knownCodeLang) }
+  }
   if (isMarkdown || isHtml || knownCodeLang || stat.size <= MAX_TEXT_PREVIEW_BYTES) {
     const handle = await fsp.open(resolved, 'r')
     try {
@@ -1433,17 +1473,10 @@ export async function readPreviewPayload(
         if (isHtml) {
           return { ...base, kind: 'html', text, truncated, language: 'html' }
         }
-        let tableSummary: PreviewPayload['tableSummary']
-        if (truncated && (knownCodeLang === 'csv' || knownCodeLang === 'tsv')) {
-          const { parser, summary } = tableParser(knownCodeLang)
-          for await (const chunk of fs.createReadStream(resolved, { encoding: 'utf8' })) parser.write(chunk)
-          parser.end()
-          tableSummary = summary()
-        }
+
         return {
           ...base,
           kind: 'code',
-          ...(tableSummary && { tableSummary }),
           text,
           truncated,
           language: knownCodeLang ?? 'text'

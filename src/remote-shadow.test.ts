@@ -4,12 +4,12 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, assert, mountWorker, test } from 'orca/testing'
 import { RemoteShadows, shadowPathFor } from './remote-shadow.ts'
-import { readPreviewPayload } from './fs-ops.ts'
+import { MAX_TABLE_READ_BYTES, MAX_TEXT_PREVIEW_BYTES, readPreviewPayload } from './fs-ops.ts'
 import { setLocale } from './i18n.ts'
 import { IconThemeResolver } from './icon-theme.ts'
 import { RemoteQuickLookCache } from './quicklook.ts'
 import { previewRows } from './tabular.ts'
-import { MAX_SHADOW_BYTES, PersistentSshSessionPool, REMOTE_PYTHON_SCRIPT, readRemotePreviewPayload } from './remote-ssh.ts'
+import { MAX_SHADOW_BYTES, PersistentSshSessionPool, REMOTE_PYTHON_SCRIPT, SshHostRegistry, readRemotePreviewPayload } from './remote-ssh.ts'
 import { activateWithDeps, deactivate } from './worker.ts'
 
 const alias = 'local-python'
@@ -60,9 +60,12 @@ test('真实 Python 拉取、缓存复用、冲突版本与本地修改，限制
   await pull()
   assert.equal(fs.statSync(file).ino, inode)
   fs.writeFileSync(file, 'changed')
-  await pull()
-  assert.equal(fs.readFileSync(file, 'utf8'), '{"a":1}')
   fs.writeFileSync(remote, '{"new":true}')
+  let kept = false
+  assert.equal(await manager.pull(pool, alias, alias, remote, { onDraft: () => { kept = true } }), file)
+  assert.ok(kept)
+  assert.equal(fs.readFileSync(file, 'utf8'), 'changed')
+  fs.writeFileSync(file, '{"a":1}')
   await pull()
   assert.equal(fs.readFileSync(file, 'utf8'), '{"new":true}')
   const fifo = path.join(dir, 'pipe')
@@ -100,7 +103,7 @@ test('显式保存经过 Orca 钩子：跨工作区、重启恢复、预热、�
   const first = daemon()
   const cache = new RemoteQuickLookCache({ baseDir: path.join(dir, 'quicklook') })
   const opened = new RemoteShadows(root)
-  const file = await opened.pull(first.pool, alias, alias, remote)
+  const file = await opened.pull(first.pool, alias, alias, remote, { hostId: 'ssh:local' })
   const pdf = await opened.pull(first.pool, alias, alias, binary)
   const original = await first.pool.request(alias, { action: 'read_shadow', path: remote })
   const cached = await cache.writeCachedFile(alias, remote, Number(original.size), Number(original.mtimeMs), fs.readFileSync(remote))
@@ -109,8 +112,11 @@ test('显式保存经过 Orca 钩子：跨工作区、重启恢复、预热、�
   await first.pool.disposeAll()
 
   const second = daemon()
+  const registered = [{ id: 'local', hostId: 'ssh:local', name: alias, connected: true, selector: 'ssh:local' }]
   const worker = await mountWorker({
-    default: api => activateWithDeps(api, { sshPool: second.pool, shadowRoot: root, remoteQlCache: cache }), deactivate
+    default: api => activateWithDeps(api, { sshPool: second.pool, shadowRoot: root, remoteQlCache: cache,
+      sshRegistry: new SshHostRegistry({ loader: async () => registered.map(host => ({ ...host })) })
+    }), deactivate
   })
   const save = (p: string, text: string, workspaceId = 'shadow-workspace') =>
     worker.hooks.fire('editor.save.before', { path: p, text, workspaceId })
@@ -172,6 +178,11 @@ test('显式保存经过 Orca 钩子：跨工作区、重启恢复、预热、�
     }
     await second.pool.request(alias, { action: 'stat', path: remote })
     assert.equal(fs.readFileSync(remote, 'utf8'), 'second')
+    registered[0].name = 'renamed'
+    await denied(file, 'new edit', /主机已移除或别名已更改/)
+    registered.length = 0
+    await denied(file, 'new edit', /主机已移除或别名已更改/)
+    assert.equal(fs.readFileSync(remote, 'utf8'), 'second')
   } finally {
     await worker.deactivate()
   }
@@ -230,7 +241,7 @@ test('并发 Python 会话保存同一基线时，只能有一个写入成功', 
   assert.equal(fs.readFileSync(file, 'utf8'), String(results.findIndex(result => result.ok)))
 })
 
-test('本地和远端 CSV 超出字节上限后仍按照全文件计算数据行数和数值列', async () => {
+test('本地和远端 CSV 在 2 MiB 内可以计算完整摘要，并限制面板传输大小', async () => {
   const source = path.join(directory(), 'data.csv')
   fs.writeFileSync(source, 'header,value,tokens,rate\n' +
     '"field\nwith newline",1234567890,"1,024",25%\n'.repeat(9999) + 'end,unavailable,"2,048",80%\n')
@@ -242,4 +253,54 @@ test('本地和远端 CSV 超出字节上限后仍按照全文件计算数据行
     assert.deepEqual(preview.tableSummary, { dataRows: 10000, numericColumns: [2, 3] })
     assert.equal(previewRows(preview.text!, preview.language!, true).rows.length, 500)
   }
+})
+
+test('显示路径改指或文件有多个硬链接时保留原文件', async () => {
+  setLocale('en')
+  const dir = fs.realpathSync(directory())
+  const first = path.join(dir, 'first')
+  const second = path.join(dir, 'second')
+  const link = path.join(dir, 'display')
+  fs.writeFileSync(first, 'first')
+  fs.writeFileSync(second, 'second')
+  fs.symlinkSync(first, link)
+  const { pool } = daemon()
+  const shadows = new RemoteShadows(path.join(dir, 'copies'))
+  const file = await shadows.pull(pool, alias, alias, link)
+  fs.unlinkSync(link)
+  fs.symlinkSync(second, link)
+  const save = () => shadows.save(file, 'edited', pool, () => assert.fail('未写入远端时不能通知成功'))
+  assert.match((await save())!.deny, /path changed/i)
+  assert.equal(fs.readFileSync(first, 'utf8'), 'first')
+  assert.equal(fs.readFileSync(second, 'utf8'), 'second')
+  fs.unlinkSync(link)
+  fs.symlinkSync(first, link)
+  const hardLink = path.join(dir, 'also-first')
+  fs.linkSync(first, hardLink)
+  for (const [locale, message] of [['en', /hard links/i], ['zh-CN', /硬链接/]] as const) {
+    setLocale(locale)
+    assert.match((await save())!.deny, message)
+    assert.equal(fs.statSync(first).ino, fs.statSync(hardLink).ino)
+    assert.equal(fs.readFileSync(first, 'utf8'), 'first')
+  }
+  setLocale('en')
+})
+
+test('本地与远端表格共用读取上限，截断后标明行数下界且本地读取可取消', async () => {
+  const source = path.join(directory(), 'large.tsv')
+  const row = 'a'.repeat(1021) + '\t7\n'
+  fs.writeFileSync(source, 'text\tcount\n' + row.repeat(2500) + 'end\tunknown\n')
+  const options = { variant: 'dark' as const, iconResolver: new IconThemeResolver(), workspaces: [] }
+  const local = await readPreviewPayload(source, options)
+  const remote = await readRemotePreviewPayload(alias, 'ssh:local', source, { ...options, pool: daemon().pool })
+  const expectedRows = Math.floor((MAX_TABLE_READ_BYTES - 'text\tcount\n'.length) / row.length)
+  for (const preview of [local, remote]) {
+    assert.equal(preview.truncated, true)
+    assert.equal(Buffer.byteLength(preview.text!), MAX_TEXT_PREVIEW_BYTES)
+    assert.deepEqual(preview.tableSummary, { dataRows: expectedRows, numericColumns: [1], partial: true })
+  }
+  const control = new AbortController()
+  const reading = readPreviewPayload(source, { ...options, signal: control.signal })
+  control.abort()
+  await assert.rejects(reading, error => error instanceof Error && error.name === 'AbortError')
 })

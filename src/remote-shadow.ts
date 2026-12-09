@@ -14,6 +14,7 @@ export const shadowRoot = path.join(
 
 export interface ShadowRecord {
   sshAlias: string
+  hostId?: string
   hostLabel: string
   remoteDisplayPath: string
   remoteRealPath: string
@@ -159,7 +160,8 @@ export class RemoteShadows {
     return inside(this.root, file) ? file : null
   }
 
-  async pull(pool: ShadowPool, alias: string, hostLabel: string, remote: string, signal?: AbortSignal) {
+  async pull(pool: ShadowPool, alias: string, hostLabel: string, remote: string,
+    options: { signal?: AbortSignal; hostId?: string; onDraft?: () => void } = {}) {
     if (this.indexError) this.loadIndex()
     fs.mkdirSync(this.root, { recursive: true, mode: 0o700 })
     if (fs.lstatSync(this.root).isSymbolicLink()) throw new Error(t('shadowRootSymlink'))
@@ -170,17 +172,33 @@ export class RemoteShadows {
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
       const before = this.records.get(file)
-      const localStat = fs.statSync(file, { throwIfNoEntry: false })
-      const reusable = before && !before.needsRefresh && localStat?.isFile() && localStat.size === before.baseSize &&
-        sha256(fs.readFileSync(file)) === before.baseSha256
+      const keepDraft = () => {
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+        if (!stat) return false
+        if (!before || !stat.isFile()) throw new Error(t('metadataMissing'))
+        if (stat.size === before.baseSize && sha256(fs.readFileSync(file)) === before.baseSha256) return false
+        before.accessed = Date.now()
+        before.hostId ??= options.hostId
+        this.persist()
+        options.onDraft?.()
+        return true
+      }
+      if (before?.hostId && options.hostId && before.hostId !== options.hostId) throw new Error(t('sshBindingChanged'))
+      if (keepDraft()) return file
+      const reusable = before && !before.needsRefresh && fs.existsSync(file)
       const reply = await pool.request(alias, {
         action: 'read_shadow', path: remote,
-        ...(reusable ? { cached: [before.remoteRealPath, before.baseSize, before.baseMtimeMs] } : {})
-      }, signal)
+        ...(reusable ? { cached: [before.remoteRealPath, before.baseSha256] } : {})
+      }, options.signal)
+      options.signal?.throwIfAborted()
+      // 下载期间编辑器可能已经自动保存，再次核对后才可替换本地副本。
+      if (keepDraft()) return file
       if (!reply.ok) throw new Error(formatRemoteFsError(String(reply.error), 'file'))
       if (reply.unchanged && reusable) {
         before.accessed = Date.now()
+        before.hostId ??= options.hostId
         if (typeof reply.mode === 'number') before.baseMode = reply.mode
+        if (typeof reply.mtimeMs === 'number') before.baseMtimeMs = reply.mtimeMs
       } else {
         const version = baseline(reply)
         if (typeof reply.dataBase64 !== 'string') throw new Error(t('remoteContentMissing'))
@@ -191,7 +209,7 @@ export class RemoteShadows {
         const editable = !binary && isUtf8(data) && isLikelyTextBuffer(data) && !data.includes(0)
         replaceFile(file, data, editable || process.platform === 'win32' ? 0o644 : 0o444)
         this.records.set(file, {
-          ...version, sshAlias: alias, hostLabel, remoteDisplayPath: remote, editable, accessed: Date.now()
+          ...version, sshAlias: alias, hostId: options.hostId, hostLabel, remoteDisplayPath: remote, editable, accessed: Date.now()
         })
       }
       this.persist()
@@ -201,32 +219,41 @@ export class RemoteShadows {
     }
   }
 
-  async save(file: string, text: string, pool: ShadowPool, synced: (previous: ShadowRecord) => void): Promise<Denial | undefined> {
+  async save(file: string, text: string, pool: ShadowPool, synced: (previous: ShadowRecord) => void,
+    verifyHost?: (record: ShadowRecord) => Promise<boolean>): Promise<Denial | undefined> {
     if (this.indexError) return { deny: t('indexReadError', this.indexError) }
     const before = this.records.get(file)
     if (!before) return { deny: t('metadataMissing') }
     if (!before.editable) return { deny: t('readOnlyShadow') }
     if (Buffer.byteLength(text) > MAX_SHADOW_WRITE_BYTES) return { deny: t('writeSizeLimit') }
-    if (!pool.isWarm?.(before.sshAlias)) {
-      pool.warmup?.(before.sshAlias)
-      const shortcut = process.platform === 'darwin' ? 'Cmd+S' : 'Ctrl+S'
-      return { deny: t('reconnecting', before.sshAlias, shortcut) }
-    }
     const key = folded(file)
     if (this.busy.has(key)) return { deny: t('saveBusy') }
     this.busy.add(key)
     const controller = new AbortController()
+    const expires = performance.now() + 1600
     const timer = setTimeout(() => controller.abort(), 1600)
     let acknowledged = false
     try {
+      if (verifyHost) {
+        const timeout = new Promise<boolean>(resolve => controller.signal.addEventListener('abort', () => resolve(false), { once: true }))
+        if (!await Promise.race([verifyHost(before), timeout])) return { deny: t('sshBindingChanged') }
+      }
+      if (!pool.isWarm?.(before.sshAlias)) {
+        pool.warmup?.(before.sshAlias)
+        const shortcut = process.platform === 'darwin' ? 'Cmd+S' : 'Ctrl+S'
+        return { deny: t('reconnecting', before.sshAlias, shortcut) }
+      }
+      const remainingMs = Math.floor(expires - performance.now())
+      if (remainingMs <= 50) return { deny: t('sshBindingChanged') }
       const reply = await pool.request(before.sshAlias, {
-        action: 'write_atomic', path: before.remoteRealPath, expectedSha256: before.baseSha256,
-        expectedMtimeMs: before.baseMtimeMs, expectedSize: before.baseSize, dataBase64: Buffer.from(text).toString('base64')
+        action: 'write_atomic', path: before.remoteRealPath, displayPath: before.remoteDisplayPath, expectedSha256: before.baseSha256,
+        writeBudgetMs: remainingMs - 50, expectedMtimeMs: before.baseMtimeMs, expectedSize: before.baseSize,
+        dataBase64: Buffer.from(text).toString('base64')
       }, controller.signal)
       if (reply.conflict) {
         before.needsRefresh = true
         this.persist()
-        return { deny: t('saveConflict') }
+        return { deny: reply.errorKey === 'remotePathChanged' ? t('remotePathChanged') : t('saveConflict') }
       }
       if (!reply.ok) return { deny: t('syncFailed', formatRemoteFsError(String(reply.error), 'file')) }
       acknowledged = true

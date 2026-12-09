@@ -731,3 +731,12 @@ test('createScaledJpegDataUri: Linux/Windows 支持可选 magick 与 ffmpeg 降�
   assert.equal(linuxNull, null)
   assert.deepEqual(linuxTools, ['magick', 'convert', 'ffmpeg'])
 })
+
+test('Windows 设备名称、冒号与尾随字符不能用于创建或重命名', () => {
+  for (const name of ['CON.txt', 'NUL.log', 'com1.cfg', 'LPT²', 'x:y', 'end.', 'end ']) {
+    assert.equal(validateEntryName(name, 'win32').ok, false, name)
+  }
+  assert.deepEqual(validateEntryName('console.txt', 'win32'), { ok: true, name: 'console.txt' })
+  assert.equal(validateEntryName('CON.txt', 'linux').ok, true)
+  assert.equal(buildMarkdownFileLink('/tmp/a[b](c).txt'), '[a\\[b\\]\\(c\\).txt](file:///tmp/a%5Bb%5D%28c%29.txt)')
+})

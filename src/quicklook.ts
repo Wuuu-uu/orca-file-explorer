@@ -56,6 +56,7 @@ export interface PlatformExecOptions {
  */
 export class QuickLookManager {
   private activeProc: SpawnLikeProcess | null = null
+  private readonly exiting = new Set<Promise<void>>()
   private activePath: string | null = null
   private spawnImpl: SpawnFn
   private onStateChange?: (activePath: string | null) => void
@@ -112,8 +113,13 @@ export class QuickLookManager {
         }
       }
 
-      proc.on('exit', clearIfCurrent)
-      proc.on('error', clearIfCurrent)
+      const exited = new Promise<void>(resolve => {
+        const done = () => { clearIfCurrent(); resolve() }
+        proc.on('exit', done)
+        proc.on('error', done)
+      })
+      this.exiting.add(exited)
+      void exited.then(() => this.exiting.delete(exited))
       this.onStateChange?.(key)
 
       return {
@@ -138,8 +144,9 @@ export class QuickLookManager {
     return true
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     this.terminateActive(false)
+    await Promise.all(this.exiting)
   }
 
   private terminateActive(notify: boolean): void {
@@ -240,20 +247,24 @@ export class RemoteQuickLookCache {
     remotePath: string,
     size: number,
     mtimeMs: number,
-    data: Buffer
+    data: Buffer,
+    signal?: AbortSignal
   ): Promise<string> {
+    signal?.throwIfAborted()
     const target = this.buildCacheFilePath(sshAlias, remotePath, size, mtimeMs)
     const entryDir = path.dirname(target)
-    await fsp.mkdir(entryDir, { recursive: true })
-    const tmpFile = `${target}.tmp-${process.pid}-${Date.now()}`
+    await fsp.mkdir(entryDir, { recursive: true, mode: 0o700 })
+    await Promise.all([fsp.chmod(this.baseDir, 0o700), fsp.chmod(entryDir, 0o700)])
+    const tmpFile = `${target}.tmp-${crypto.randomUUID()}`
     try {
-      await fsp.writeFile(tmpFile, data)
+      await fsp.writeFile(tmpFile, data, { mode: 0o600, flag: 'wx', signal })
+      signal?.throwIfAborted()
       await fsp.rename(tmpFile, target)
     } catch (err) {
       await fsp.rm(tmpFile, { force: true }).catch(() => {})
       throw err
     }
-    void this.pruneOldEntries()
+    await this.pruneOldEntries()
     return target
   }
 
@@ -289,6 +300,10 @@ export class RemoteQuickLookCache {
       // 忽略清理异常
     }
   }
+}
+
+export function folderPickerPath(stdout: string): string {
+  return stdout.replace(/\r?\n$/, '')
 }
 
 export function windowsFolderDialogCommand() {
@@ -332,7 +347,7 @@ export async function pickLocalFolder(
         execOpts
       )
       if (options.signal?.aborted) return { cancelled: true }
-      const picked = stdout.trim()
+      const picked = folderPickerPath(stdout)
       if (!picked) {
         return { cancelled: true }
       }
@@ -355,7 +370,7 @@ export async function pickLocalFolder(
       const command = windowsFolderDialogCommand()
       const { stdout } = await execImpl(command.file, command.args, { ...execOpts, env: command.env })
       if (options.signal?.aborted) return { cancelled: true }
-      const picked = stdout.trim()
+      const picked = folderPickerPath(stdout)
       if (!picked) {
         return { cancelled: true }
       }
@@ -377,7 +392,7 @@ export async function pickLocalFolder(
         execOpts
       )
       if (options.signal?.aborted) return { cancelled: true }
-      const picked = stdout.trim()
+      const picked = folderPickerPath(stdout)
       if (!picked) return { cancelled: true }
       return { cancelled: false, path: picked.length > 1 ? picked.replace(/\/+$/, '') : picked }
     } catch (err) {
@@ -402,7 +417,7 @@ export async function pickLocalFolder(
         execOpts
       )
       if (options.signal?.aborted) return { cancelled: true }
-      const picked = stdout.trim()
+      const picked = folderPickerPath(stdout)
       if (!picked) return { cancelled: true }
       return { cancelled: false, path: picked.length > 1 ? picked.replace(/\/+$/, '') : picked }
     } catch (err) {
