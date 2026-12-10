@@ -62,6 +62,7 @@ export interface WorkspaceInfo {
   hostId: string | null
   /** 若该工作区来自本机桌面端 workspace.list，记录桌面端用于 workspace.open / editor.open 的 ID。 */
   desktopWorkspaceId?: string
+  projectId?: string
   /** 本机桌面端 workspace.list 返回的原始 hostId（如 local、null、ssh:...、runtime:<envId>）。 */
   rawHostId?: string | null
   /** 若该工作区来自远端 orcad（--environment worktree list / repo add），记录远端 worktree ID。 */

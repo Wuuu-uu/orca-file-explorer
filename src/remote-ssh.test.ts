@@ -123,7 +123,7 @@ test('parseOrcaHostListJson 与 SshHostRegistry: 正确映射 ssh:<id> -> 主机
 
 test('validateSshAlias 与 buildSshExecArgs: 严防选项注入与命令拼接，用户路径绝不出现在 argv', async () => {
   assert.equal(validateSshAlias('dev-box').ok, true)
-  assert.equal(validateSshAlias('root@10.0.0.1').ok, true)
+  assert.equal(validateSshAlias('root@192.0.2.1').ok, true)
   assert.equal(validateSshAlias('-oProxyCommand=id').ok, false)
   assert.equal(validateSshAlias('Server; rm -rf /').ok, false)
   assert.equal(validateSshAlias('Server$(whoami)').ok, false)
@@ -496,11 +496,11 @@ test('validateSshAlias 与 parseSshConfigHostAliases: 校验空白/中文主机�
   const aliases = parseSshConfigHostAliases(`
     # 注释行
     Host dev-box compute-node
-      HostName 10.0.0.1
+      HostName 192.0.2.1
     Host *.internal *
       User root
     Host "Quoted_Alias"
-      HostName 10.0.0.2
+      HostName 192.0.2.2
   `)
   assert.equal(aliases.has('dev-box'), true)
   assert.equal(aliases.has('compute-node'), true)

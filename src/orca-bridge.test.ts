@@ -17,7 +17,6 @@ import {
   isUnsafeRemoteBridgeRoot,
   locateOrcaBinary,
   mapDesktopWorkspaces,
-  newFolderSetupForRollback,
   mergeWorkspaceLists,
   openOrBridgeLocalFile,
   openOrBridgeRemoteFile,
@@ -1117,14 +1116,4 @@ test('敏感配置目录、子目录及指向其文件或目录的链接均拒�
     }
   }
   assert.ok(resolveSafeBridgeDir(path.join(publicDir, 'notes'), publicDir, { homeDir: home }).ok)
-})
-
-test('隐藏失败后只选择这次新增并与本机目录匹配的文件夹注册', () => {
-  const dir = makeBridgeTempDir()
-  const setup = { id: 'folder-setup', repoId: 'registered-folder', path: dir, kind: 'folder', hostId: 'local' }
-  assert.equal(newFolderSetupForRollback(setup.repoId, dir, new Set(), [setup]), setup.id)
-  assert.equal(newFolderSetupForRollback(setup.repoId, dir, new Set([setup.repoId]), [setup]), undefined)
-  for (const change of [{ path: path.dirname(dir) }, { hostId: 'ssh:other' }, { kind: 'git' }, { repoId: 'existing' }]) {
-    assert.equal(newFolderSetupForRollback(setup.repoId, dir, new Set(), [{ ...setup, ...change }]), undefined)
-  }
 })

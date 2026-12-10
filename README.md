@@ -43,9 +43,13 @@ For remote folders, set up a host in Orca with an SSH alias that works without a
 
 ## Remote editing
 
-Opening a regular remote file up to **15 MiB** downloads a local copy into one hidden Orca workspace. Reopening preserves an unsynced local draft and displays a notice. A clean copy refreshes when the remote contents change. You can read images, PDFs, and Office documents using the corresponding Orca viewers.
+File Explorer opens local and SSH files in an existing Orca workspace when possible. For SSH files it resolves symbolic links first. If the real file lies outside the available workspaces, or the desktop cannot open it there, the plugin downloads a copy of a regular file up to **15 MiB** into a shared preview workspace. Reopening preserves an unsynced draft. A clean copy refreshes when the remote contents change. Images, PDFs, and Office documents open in their Orca viewers.
 
-To write back UTF-8 text, explicitly save in the editor. The saved contents can be up to **4 MiB**. Over the SSH connection, the plugin checks the current remote file’s SHA-256 digest against the version you opened. If the displayed path still points to the same file, the digest matches, and the file has only one hard link, the plugin writes a temporary file in the same directory, preserves permission bits, and atomically replaces the original. A **Saved to remote host** notification confirms that the server acknowledged the write. Autosave updates only the local copy.
+**Temporary workspaces.** Hidden local folder projects created by File Explorer become eligible for removal **15 minutes after you leave**. Returning resets the timer. If the plugin was asleep, it checks on wake. Cleanup removes the Orca registration and preserves files on disk. Unsynced remote drafts delay cleanup. Unhide the project, rename or pin its root workspace, add a comment or worktree, or open a terminal or agent in it to keep it permanently.
+
+In Orca 1.4.301, repeating `orca repo add` on an already hidden folder leaves its metadata unchanged. To keep that project, unhide it in Orca’s hidden projects list or open a terminal there.
+
+To sync a UTF-8 local preview copy, explicitly save it in the editor. The saved contents can be up to **4 MiB**. Over the SSH connection, the plugin checks the current remote file’s SHA-256 digest against the version you opened. If the displayed path still points to the same file, the digest matches, and the file has only one hard link, the plugin writes a temporary file in the same directory, preserves permission bits, and atomically replaces the original. A **Saved to remote host** notification confirms that the server acknowledged the write. Autosave updates only the local copy.
 
 If the connection is warming up, wait a few seconds and save again. If the file changed elsewhere or the server’s reply timed out, use the panel preview to inspect the current remote contents alongside your local draft.
 
@@ -66,7 +70,7 @@ File Explorer runs a trusted Node.js worker under your operating-system account.
 | --- | --- |
 | `workspace:read` | List workspaces and projects for import and determine which workspace owns a file. |
 | `workspace:write` | Open workspaces and editor tabs, register and hide folder workspaces when needed, and return to the previous Orca view. |
-| `storage:own` | Save the plugin’s mounted folders, their order and pins, and expanded tree items. |
+| `storage:own` | Save mounted folders, pins, expanded tree items, and the identities and departure times of temporary projects. |
 | `settings:own` | Read the five plugin settings, receive changes, and persist changes made from the panel. |
 | `notifications:show` | Show the result of a remote save, including conflicts and reconnect instructions. |
 | `editor.save.before` | Check explicit saves of files inside this plugin’s shadow workspace. Other files pass immediately, with no file reads, network requests, or changes to their save. |

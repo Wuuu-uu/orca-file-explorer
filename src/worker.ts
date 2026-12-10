@@ -14,6 +14,7 @@ import {
   createFsEntry,
   isMountedParent,
   listDirectory,
+  matchLocalWorkspace,
   matchWorkspaceForHost,
   moveToTrashSafe,
   normalizePosixPath,
@@ -29,9 +30,11 @@ import { IconThemeResolver } from './icon-theme.ts'
 import {
   bridgeLocalFolderWorkspace,
   fetchSupportedWorkspaces,
+  findDeepestContainingRoot,
   mapDesktopWorkspaces,
   mergeWorkspaceLists,
   openOrBridgeLocalFile,
+  resolveSafeBridgeDir,
   type BridgeLocalDeps,
   type BridgeLocalResult
 } from './orca-bridge.ts'
@@ -73,6 +76,7 @@ import {
 } from './remote-ssh.ts'
 
 import { RemoteShadows, type ShadowPool } from './remote-shadow.ts'
+import { EphemeralBridges, LocalBridgeProjects } from './ephemeral-bridges.ts'
 
 const STORAGE_ROOTS_KEY = 'mountedRoots'
 const STORAGE_EXPANDED_KEY = 'expandedPaths'
@@ -261,6 +265,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   const pool = deps.sshPool ?? new PersistentSshSessionPool()
   activePool = pool
   let desktopWorkspaces: WorkspaceInfo[] = []
+  let workspaceRemovalRevision = 0
   let cachedWorkspaces: WorkspaceInfo[] = []
   let cachedSshHosts: SshHostInfo[] = []
   const shadows = new RemoteShadows(deps.shadowRoot)
@@ -276,7 +281,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   activeShutdown = () => {
     disposed = true
     lifetime.abort()
-    return Promise.allSettled([...pending])
+    return Promise.allSettled([bridges.stop(), ...pending])
   }
   let lastVariant: ThemeVariant = 'dark'
   let panelLocale: string | undefined
@@ -339,7 +344,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   const bridgeLocal =
     deps.bridgeLocalFolder ??
     ((api: OrcaWorkerApi, absPath: string, localRoots: readonly string[]) =>
-      bridgeLocalFolderWorkspace(api, absPath, localRoots, deps.bridgeDeps))
+      bridgeLocalFolderWorkspace(api, absPath, localRoots, bridgeDeps))
   const fetchRemoteWorkspacesImpl =
     deps.fetchRemoteWorkspaces ??
     ((hosts: readonly SshHostInfo[]) =>
@@ -347,10 +352,27 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
         locateOrcaBin: deps.bridgeDeps?.locateOrcaBin,
         execOrca: deps.bridgeDeps?.execOrca
       }))
-  let shadowBridge: Promise<BridgeLocalResult> | undefined
   let shadowWorkspace: string | undefined
+  const bridges = new EphemeralBridges({
+    storage: orca.storage,
+    context: () => orca.host.call('workspace.readContext', {}),
+    projects: new LocalBridgeProjects(deps.bridgeDeps),
+    hasDraft: () => shadows.hasUnsyncedDraft(),
+    removed: record => {
+      workspaceRemovalRevision++
+      desktopWorkspaces = desktopWorkspaces.filter(w => w.projectId !== record.repoId && w.id !== record.workspaceId)
+      mergeCachedWorkspaces()
+      if (record.kind === 'remote-shadow') shadowWorkspace = undefined
+    }
+  })
+  const bridgeDeps: BridgeLocalDeps = { ...deps.bridgeDeps, onCreated: record => bridges.register(record) }
+  function maintain(work: Promise<void>) {
+    void track(work).catch(error => console.warn('File Explorer cleanup:', error))
+  }
+  const unavailableUntil = new Map<string, number>()
   let settingsReady: Promise<ExplorerSettings>
   refreshSettings()
+  maintain(bridges.wake())
 
   function notify(title: string, body: string): void {
     if (!disposed) void orca.host.call('notifications.show', { title: `File Explorer · ${title}`, body }).catch(() => {})
@@ -444,7 +466,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   }
 
   async function refreshWorkspaces(hosts = cachedSshHosts): Promise<WorkspaceInfo[]> {
-    desktopWorkspaces = await fetchSupportedWorkspaces(orca, hosts)
+    const revision = workspaceRemovalRevision
+    const workspaces = await fetchSupportedWorkspaces(orca, hosts)
+    if (revision !== workspaceRemovalRevision) return refreshWorkspaces(hosts)
+    desktopWorkspaces = workspaces
     return mergeCachedWorkspaces()
   }
 
@@ -476,10 +501,12 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     postPanel('explorer.workspaces.updated', { changed: true })
   }
 
-  async function resolveSshTarget(hostId: string): Promise<
+  async function resolveSshTarget(hostId: string, refresh = true): Promise<
     { ok: true; sshTarget: string; hostLabel: string } | { ok: false; error: string }
   > {
-    const host = (await refreshSshHosts(true)).find(item => item.hostId === hostId)
+    const cached = refresh ? undefined : cachedSshHosts.find(item => item.hostId === hostId)
+    if (cached && !sshRegistry.isFresh()) void track(refreshSshHosts()).catch(() => {})
+    const host = cached ?? (await refreshSshHosts(refresh)).find(item => item.hostId === hostId)
     if (disposed || !host) return { ok: false, error: t('sshHostMissing') }
     const validated = validateSshAlias(host.name)
     if (!validated.ok) return validated
@@ -509,9 +536,17 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   }
 
   // 订阅工作区变更事件，动态同步“在 Orca 原生打开”的工作区归属信息
-  for (const eventName of ['workspace.changed', 'workspace.created', 'workspace.removed'] as const) {
+  activeDisposables.push(orca.events.on('workspace.changed', event => {
+    maintain(bridges.focusChanged(event.context))
+    void track(broadcastRootsUpdate()).catch(() => {})
+  }))
+  for (const eventName of ['workspace.created', 'workspace.removed'] as const) {
     activeDisposables.push(
-      orca.events.on(eventName, () => {
+      orca.events.on(eventName, event => {
+        if (eventName === 'workspace.removed') {
+          if (shadowWorkspace === event.workspaceListId || shadowWorkspace === event.workspaceId) shadowWorkspace = undefined
+          maintain(bridges.workspaceRemoved(event.workspaceId, event.workspaceListId).then(() => bridges.wake()))
+        } else maintain(bridges.wake())
         void track(broadcastRootsUpdate()).catch(() => {})
       })
     )
@@ -526,6 +561,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
 
   // 1. 初始化状态
   handlePanel('explorer.init', async ({ variant, systemLocale }) => {
+    maintain(bridges.wake())
     if (systemLocale) panelLocale = systemLocale
     void track(discoverInBackground()).catch(() => {})
     lastVariant = variant
@@ -1160,36 +1196,77 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     const effectiveHostId = normalizeHostId(hostId)
 
     if (isRemoteHostId(effectiveHostId)) {
+      const release = bridges.locks.reserveOpen(fs.existsSync(shadows.root) ? fs.realpathSync(shadows.root) : shadows.root)
       try {
-        const host = await resolveSshTarget(effectiveHostId)
+        const host = await resolveSshTarget(effectiveHostId, false)
         if (!host.ok) throw new Error(host.error)
+        const binding = cachedSshHosts.find(h => h.hostId === effectiveHostId)
+        const candidates = new Map(cachedWorkspaces.filter(ws =>
+          ws.path.startsWith('/') &&
+          (ws.hostId === effectiveHostId || (binding?.runtimeHostId && ws.hostId === binding.runtimeHostId)) &&
+          (!ws.envName || ws.envName === binding?.envName) &&
+          (unavailableUntil.get(ws.desktopWorkspaceId ?? ws.id) ?? 0) <= Date.now()
+        ).map(ws => [ws.path, ws]))
         let keptDraft = false
         const file = await shadows.pull(pool, host.sshTarget, host.hostLabel, targetPath, {
-          signal: context.signal, hostId: effectiveHostId, onDraft: () => { keptDraft = true }
+          signal: context.signal, hostId: effectiveHostId, onDraft: () => { keptDraft = true },
+          native: {
+            roots: [...candidates.keys()],
+            open: async (root, relative) => {
+              if (isStale()) return true
+              const ws = candidates.get(root)!
+              const workspaceId = ws.desktopWorkspaceId ?? ws.id
+              const signal = AbortSignal.any([context.signal, AbortSignal.timeout(750)])
+              try {
+                const result = await orca.host.call('workspace.open', { workspaceId }, { signal })
+                if (!result.opened) throw new Error(t('desktopSwitchFailed'))
+                if (isStale()) return true
+                const current = await orca.host.call('workspace.readContext', {}, { signal })
+                const id = current?.workspaceId
+                if (!id || (id !== workspaceId && id !== ws.remoteWorktreeId && id !== ws.projectId + '::' + ws.path)) {
+                  throw new Error(t('desktopSwitchFailed'))
+                }
+              } catch {
+                if (!isStale()) unavailableUntil.set(workspaceId, Date.now() + 60_000)
+                return false
+              }
+              if (isStale()) return true
+              try {
+                return (await orca.host.call('editor.open', { workspaceId, path: relative }, { signal })).opened
+              } catch {
+                return false
+              }
+            }
+          }
         })
         if (isStale()) return { opened: false, stale: true }
-        let bridged = false
-        if (!shadowWorkspace) {
-          shadowBridge ??= bridgeLocalFolderWorkspace(orca, file, [shadows.root], {
-            ...deps.bridgeDeps, exactRoot: shadows.root
-          }).finally(() => { shadowBridge = undefined })
-          const result = await shadowBridge
-          if (!result.ok) throw new Error(result.reason)
-          shadows.bindWorkspace(result.workspaceId)
-          shadowWorkspace = result.workspaceId
-          bridged = result.bridged
-        }
-        if (isStale()) return { opened: false, stale: true }
-        const workspaceId = shadowWorkspace
-        await orca.host.call('workspace.open', { workspaceId })
-        if (isStale()) return { opened: false, stale: true }
-        await orca.host.call('editor.open', { workspaceId, path: path.relative(shadows.root, file).split(path.sep).join('/') })
-        if (keptDraft) notify(t('syncNotice'), t('draftKept', platform === 'darwin' ? 'Cmd+S' : 'Ctrl+S'))
-        return { opened: true, bridged }
+        if (file === null) return { opened: true, bridged: false }
+        return await bridges.locks.open(fs.realpathSync(shadows.root), async () => {
+          if (isStale()) return { opened: false, stale: true }
+          let bridged = false
+          if (!shadowWorkspace) {
+            const result = await bridgeLocalFolderWorkspace(orca, file, [shadows.root], {
+              ...bridgeDeps, exactRoot: shadows.root
+            })
+            if (!result.ok) throw new Error(result.reason)
+            shadows.bindWorkspace(result.workspaceId)
+            shadowWorkspace = result.workspaceId
+            bridged = result.bridged
+          }
+          if (isStale()) return { opened: false, stale: true }
+          const workspaceId = shadowWorkspace
+          await orca.host.call('workspace.open', { workspaceId })
+          if (isStale()) return { opened: false, stale: true }
+          await orca.host.call('editor.open', { workspaceId, path: path.relative(shadows.root, file).split(path.sep).join('/') })
+          if (keptDraft) notify(t('syncNotice'), t('draftKept', platform === 'darwin' ? 'Cmd+S' : 'Ctrl+S'))
+          return { opened: true, bridged }
+        })
       } catch (error) {
         if (isStale()) return { opened: false, stale: true }
         shadowWorkspace = undefined
         return { opened: false, fallbackInline: true, reason: t('remoteOpenError', error instanceof Error ? error.message : String(error)) }
+      } finally {
+        release()
       }
     }
 
@@ -1201,19 +1278,17 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     if (isStale()) return { opened: false, stale: true }
 
     const localRootPaths = stored.filter((r) => !isRemoteHostId(r.hostId)).map((r) => r.path)
-    const localRes = await openOrBridgeLocalFile(
-      orca,
-      {
-        targetPath,
-        mountedLocalRoots: localRootPaths,
-        workspaces,
-        autoBridgeEnabled: settings.autoBridgeLocalFolders,
-        isStale,
-        bridgeLocal
-      },
-      deps.bridgeDeps
-    )
-    cachedWorkspaces = localRes.workspaces
+    const existing = matchLocalWorkspace(targetPath, workspaces)
+    const existingRoot = existing && workspaces.find(w => w.id === existing.workspaceId)?.path
+    const candidate = existingRoot ? { ok: true as const, dir: existingRoot } : resolveSafeBridgeDir(
+      targetPath, findDeepestContainingRoot(targetPath, localRootPaths), deps.bridgeDeps)
+    const openLocal = () => openOrBridgeLocalFile(orca, {
+      targetPath, mountedLocalRoots: localRootPaths, workspaces: cachedWorkspaces,
+      autoBridgeEnabled: settings.autoBridgeLocalFolders, isStale, bridgeLocal
+    }, bridgeDeps)
+    const localRes = candidate.ok && fs.existsSync(candidate.dir)
+      ? await bridges.locks.open(fs.realpathSync(candidate.dir), openLocal)
+      : await openLocal()
     if (localRes.bridged) {
       postPanel('explorer.workspaces.updated', { changed: true })
     }

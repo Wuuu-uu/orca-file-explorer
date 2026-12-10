@@ -56,9 +56,14 @@ test('真实 Python 拉取、缓存复用、冲突版本与本地修改，限制
   const { pool } = daemon()
   const pull = () => manager.pull(pool, alias, alias, remote)
   const file = await pull()
+  assert.equal(await manager.hasUnsyncedDraft(), false)
   const inode = fs.statSync(file).ino
   await pull()
   assert.equal(fs.statSync(file).ino, inode)
+  fs.writeFileSync(file, 'changed')
+  assert.equal(await manager.hasUnsyncedDraft(), true)
+  fs.writeFileSync(file, '{"b":1}')
+  assert.equal(await new RemoteShadows(manager.root).hasUnsyncedDraft(), true)
   fs.writeFileSync(file, 'changed')
   fs.writeFileSync(remote, '{"new":true}')
   let kept = false
@@ -91,6 +96,48 @@ test('同一条常驻连接在语言切换后返回当前语言的远端错误',
   } finally {
     setLocale('en')
   }
+})
+
+test('常驻 SSH 在一次请求中匹配最深的真实工作区，越界软链接直接返回文件内容', async () => {
+  const dir = directory()
+  const project = path.join(dir, 'project')
+  const sub = path.join(project, 'nested')
+  const aliasRoot = path.join(dir, 'linked-workspace')
+  fs.mkdirSync(sub, { recursive: true })
+  fs.symlinkSync(sub, aliasRoot)
+  fs.writeFileSync(path.join(sub, 'inside.txt'), 'inside')
+  fs.writeFileSync(path.join(dir, 'outside.txt'), 'outside')
+  fs.symlinkSync(path.join(dir, 'outside.txt'), path.join(sub, 'escape'))
+  const { pool } = daemon()
+  const request = (name: string) => pool.request(alias, {
+    action: 'read_shadow', path: path.join(aliasRoot, name), workspaceRoots: [project, aliasRoot]
+  })
+  const hit = await request('inside.txt')
+  assert.equal(hit.ok, true)
+  assert.equal(hit.workspaceRoot, aliasRoot)
+  assert.equal(hit.relativePath, 'inside.txt')
+  assert.equal(hit.dataBase64, undefined)
+  const escaped = await request('escape')
+  assert.equal(escaped.workspaceRoot, undefined)
+  assert.equal(Buffer.from(String(escaped.dataBase64), 'base64').toString(), 'outside')
+  const shadows = new RemoteShadows(path.join(dir, 'remote-shadow'))
+  const direct = await shadows.pull(pool, alias, alias, path.join(aliasRoot, 'inside.txt'), {
+    native: {
+      roots: [project, aliasRoot],
+      open: async (root, relative) => {
+        const file = await fs.promises.open(path.join(root, relative), 'r')
+        try {
+          assert.equal(await file.readFile('utf8'), 'inside')
+          return true
+        } finally {
+          await file.close()
+        }
+      }
+    }
+  })
+  assert.equal(direct, null)
+  assert.equal(fs.existsSync(shadows.root), false)
+  assert.equal(fs.existsSync(path.join(dir, 'remote-shadow-index.json')), false)
 })
 
 test('显式保存经过 Orca 钩子：跨工作区、重启恢复、预热、只读、上限、写回、冲突与超时', async () => {

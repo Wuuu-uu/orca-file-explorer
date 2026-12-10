@@ -61,6 +61,16 @@ def handle_shadow(req, target):
         return {"ok": False, "conflict": True, "errorKey": "remotePathChanged"}
     if not stat_mod.S_ISREG(os.stat(real).st_mode):
         return {"ok": False, "errorKey": "regularOnly"}
+    if not writing and req.get("workspaceRoots"):
+        # 同时解析工作区与文件的真实路径。未命中时在同一次请求内继续读取文件。
+        best = None
+        for root in req["workspaceRoots"]:
+            canonical = os.path.realpath(root)
+            if os.path.commonpath([canonical, real]) == canonical and real != canonical:
+                if best is None or len(canonical) > len(best[0]):
+                    best = (canonical, root)
+        if best:
+            return {"ok": True, "workspaceRoot": best[1], "relativePath": os.path.relpath(real, best[0])}
     # O_NONBLOCK 防止读取时目标变成 FIFO 后一直等待。
     fd = os.open(real, (os.O_RDWR if writing else os.O_RDONLY) | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "r+b" if writing else "rb") as source:

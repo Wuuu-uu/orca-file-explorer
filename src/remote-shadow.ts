@@ -31,6 +31,11 @@ export type ShadowPool = Pick<PersistentSshSessionPool, 'request'> &
   Partial<Pick<PersistentSshSessionPool, 'isWarm' | 'warmup' | 'disposeAll'>>
 type SaveEvent = { workspaceId: string | null; path: string; text: string }
 type Denial = { deny: string }
+type PullOptions = { signal?: AbortSignal; hostId?: string; onDraft?: () => void }
+type NativeOpen = {
+  roots: string[]
+  open: (root: string, relativePath: string) => Promise<boolean>
+}
 
 function sha256(data: string | Buffer): string {
   return createHash('sha256').update(data).digest('hex')
@@ -160,17 +165,18 @@ export class RemoteShadows {
     return inside(this.root, file) ? file : null
   }
 
+  pull(pool: ShadowPool, alias: string, hostLabel: string, remote: string,
+    options: PullOptions & { native: NativeOpen }): Promise<string | null>
+  pull(pool: ShadowPool, alias: string, hostLabel: string, remote: string, options?: PullOptions): Promise<string>
   async pull(pool: ShadowPool, alias: string, hostLabel: string, remote: string,
-    options: { signal?: AbortSignal; hostId?: string; onDraft?: () => void } = {}) {
+    options: PullOptions & { native?: NativeOpen } = {}): Promise<string | null> {
     if (this.indexError) this.loadIndex()
-    fs.mkdirSync(this.root, { recursive: true, mode: 0o700 })
-    if (fs.lstatSync(this.root).isSymbolicLink()) throw new Error(t('shadowRootSymlink'))
+    if (fs.lstatSync(this.root, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(t('shadowRootSymlink'))
     const file = shadowPathFor(this.root, alias, remote, this.names)
     const key = folded(file)
     if (this.busy.has(key)) throw new Error(t('syncBusy'))
     this.busy.add(key)
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
       const before = this.records.get(file)
       const keepDraft = () => {
         const stat = fs.lstatSync(file, { throwIfNoEntry: false })
@@ -186,10 +192,22 @@ export class RemoteShadows {
       if (before?.hostId && options.hostId && before.hostId !== options.hostId) throw new Error(t('sshBindingChanged'))
       if (keepDraft()) return file
       const reusable = before && !before.needsRefresh && fs.existsSync(file)
-      const reply = await pool.request(alias, {
+      const request = {
         action: 'read_shadow', path: remote,
         ...(reusable ? { cached: [before.remoteRealPath, before.baseSha256] } : {})
-      }, options.signal)
+      }
+      const native = options.native
+      let reply = await pool.request(alias, native?.roots.length ? { ...request, workspaceRoots: native.roots } : request, options.signal)
+      if (native && reply.ok && typeof reply.workspaceRoot === 'string') {
+        options.signal?.throwIfAborted()
+        if (keepDraft()) return file
+        const relative = reply.relativePath
+        if (native.roots.includes(reply.workspaceRoot) && typeof relative === 'string' && relative &&
+          !path.posix.isAbsolute(relative) && !relative.split('/').includes('..') &&
+          await native.open(reply.workspaceRoot, relative)) return null
+        options.signal?.throwIfAborted()
+        reply = await pool.request(alias, request, options.signal)
+      }
       options.signal?.throwIfAborted()
       // 下载期间编辑器可能已经自动保存，再次核对后才可替换本地副本。
       if (keepDraft()) return file
@@ -207,6 +225,7 @@ export class RemoteShadows {
         const ext = path.extname(remote).toLowerCase()
         const binary = ext in IMAGE_MIME_BY_EXT || /^(?:\.pdf|\.(?:ppt|doc|xls)[xm]?)$/.test(ext)
         const editable = !binary && isUtf8(data) && isLikelyTextBuffer(data) && !data.includes(0)
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
         replaceFile(file, data, editable || process.platform === 'win32' ? 0o644 : 0o444)
         this.records.set(file, {
           ...version, sshAlias: alias, hostId: options.hostId, hostLabel, remoteDisplayPath: remote, editable, accessed: Date.now()
@@ -292,5 +311,19 @@ export class RemoteShadows {
       total -= size
       // 保留元数据，仍打开的标签页可以校验原版本并保存。
     }
+  }
+
+  async hasUnsyncedDraft(): Promise<boolean> {
+    if (this.indexError || this.busy.size) return true
+    for (const [file, record] of this.records) {
+      const st = await fs.promises.lstat(file).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+        return null
+      })
+      if (!st) continue
+      if (!st.isFile() || st.size !== record.baseSize ||
+        sha256(await fs.promises.readFile(file)) !== record.baseSha256) return true
+    }
+    return this.busy.size > 0
   }
 }

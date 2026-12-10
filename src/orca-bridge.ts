@@ -6,6 +6,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
+import type { BridgeRegistration } from './ephemeral-bridges.ts'
 import {
   isPathInside,
   isPosixPathInside,
@@ -31,7 +32,7 @@ const DEFAULT_REMOTE_DESKTOP_RETRY_DELAY_MS = 250
 export type BridgeExecFileFn = (
   file: string,
   args: string[],
-  options?: { timeout?: number; maxBuffer?: number }
+  options?: { timeout?: number; maxBuffer?: number; signal?: AbortSignal }
 ) => Promise<{ stdout: string; stderr: string }>
 
 export interface LocateOrcaBinaryOptions {
@@ -170,6 +171,7 @@ export async function execOrcaCli(
   options: {
     timeout?: number
     maxBuffer?: number
+    signal?: AbortSignal
     platform?: NodeJS.Platform
     env?: NodeJS.ProcessEnv
     execFileImpl?: BridgeExecFileFn
@@ -185,6 +187,7 @@ export async function execOrcaCli(
 
   const timeout = options.timeout ?? 15_000
   const maxBuffer = options.maxBuffer ?? 4 * 1024 * 1024
+  const execOptions = { timeout, maxBuffer, ...(options.signal ? { signal: options.signal } : {}) }
 
   if (platform === 'win32' && /\.(cmd|bat)$/i.test(orcaBin)) {
     const resolved = resolveDirectWindowsOrcaCommand(orcaBin, {
@@ -197,10 +200,10 @@ export async function execOrcaCli(
         t('nativeCliRequired')
       )
     }
-    return execImpl(resolved.file, [...resolved.prefixArgs, ...args], { timeout, maxBuffer })
+    return execImpl(resolved.file, [...resolved.prefixArgs, ...args], execOptions)
   }
 
-  return execImpl(orcaBin, args, { timeout, maxBuffer })
+  return execImpl(orcaBin, args, execOptions)
 }
 
 function normalizeForComparison(rawDir: string, platform: NodeJS.Platform): string {
@@ -532,6 +535,7 @@ export interface RawDesktopWorkspace {
   id: string
   path: string
   hostId: string | null
+  projectId?: string | null
   name?: string
   branch?: string | null
   kind?: string
@@ -575,6 +579,7 @@ export function mapDesktopWorkspaces(
       rawHostId: w.hostId
     }
     if (mappedSsh?.envName) info.envName = mappedSsh.envName
+    if (w.projectId) info.projectId = w.projectId
     if (w.name) info.name = w.name
     if (w.branch !== undefined) info.branch = w.branch
     if (w.kind) info.kind = w.kind
@@ -645,8 +650,9 @@ export async function fetchSupportedWorkspaces(
 
 export interface BridgeLocalDeps {
   exactRoot?: string
+  onCreated?: (record: BridgeRegistration) => Promise<void>
   locateOrcaBin?: () => string | null
-  execOrca?: (bin: string, args: string[]) => Promise<{ stdout: string; stderr: string }>
+  execOrca?: (bin: string, args: string[], options?: { timeout?: number; signal?: AbortSignal }) => Promise<{ stdout: string; stderr: string }>
   homeDir?: string
   platform?: NodeJS.Platform
   retryDelayMs?: number
@@ -722,7 +728,7 @@ function extractRepoId(parsed: Record<string, unknown> | null): string | null {
   return null
 }
 
-function findDeepestContainingRoot(absPath: string, mountedLocalRoots: readonly string[]): string | null {
+export function findDeepestContainingRoot(absPath: string, mountedLocalRoots: readonly string[]): string | null {
   let best: string | null = null
   for (const root of mountedLocalRoots) {
     if (!root) continue
@@ -735,46 +741,23 @@ function findDeepestContainingRoot(absPath: string, mountedLocalRoots: readonly 
   return best
 }
 
-/**
- * 自动将未注册的本地文件夹桥接为隐藏 Orca 文件夹工作区：
- * 1. 先查 `workspace.list`，已命中则直接返回；
- * 2. 防呆校验排除 `/`、盘符根与 `$HOME`；
- * 3. `orca repo add --path <bridgeDir> --kind folder --json` 注册；
- * 4. 立即通过 `project.setHidden`（失败则回退 `orca repo hide`）从左侧栏隐藏；
- * 5. 刷新 `workspace.list` 返回匹配的 `workspaceId` 与 `relativePath`。
- */
-interface LocalFolderSetup {
-  id: string
-  repoId: string
-  hostId: string
-  kind: string
-  path: string
-}
-
-export function newFolderSetupForRollback(repoId: string, dir: string, previous: ReadonlySet<string>, setups: LocalFolderSetup[]) {
-  if (previous.has(repoId)) return undefined
-  return setups.find(s => s.repoId === repoId && s.hostId === LOCAL_HOST_ID && s.kind === 'folder' &&
-    canonicalBridgePath(s.path, {}) === canonicalBridgePath(dir, {}))?.id
-}
-
-export async function rollbackNewFolderRegistration(
-  bin: string, run: NonNullable<BridgeLocalDeps['execOrca']>, id: string, dir: string, previous: ReadonlySet<string>
-): Promise<void> {
+export async function addMissingLocalFolder(
+  dir: string, bin: string, run: NonNullable<BridgeLocalDeps['execOrca']>
+) {
   const local = ['--environment', 'local']
-  const query = async (args: string[]) => JSON.parse((await run(bin, [...args, ...local, '--json'])).stdout).result
-  const { setups } = await query(['project', 'setups', '--host', 'local'])
-  const setupId = newFolderSetupForRollback(id, dir, previous, setups)
-  if (!setupId) throw new Error(t('shadowProjectMissing'))
-  const list = await query(['worktree', 'list', '--repo', 'id:' + id])
-  const root = list.worktrees[0]
-  if (!root || list.totalCount !== 1 || root.id !== id + '::' + root.path ||
-      canonicalBridgePath(root.path, {}) !== canonicalBridgePath(dir, {})) {
-    throw new Error(t('bridgeInUse'))
-  }
-  const terminals = await query(['terminal', 'list', '--worktree', 'id:' + root.id])
-  if (terminals.totalCount !== 0) throw new Error(t('bridgeInUse'))
-  // Orca 为新注册的目录自动保存一个根工作区；移除这条记录需要 --force。
-  await query(['project', 'setup-delete', '--host', 'local', '--setup', setupId, '--force'])
+  const list = await run(bin, ['repo', 'list', ...local, '--json'])
+  const repos: { id: string; path: string; sshConnectionId?: string }[] = JSON.parse(list.stdout).result.repos
+  const actual = canonicalBridgePath(dir, {})
+  if (repos.some(r => !r.sshConnectionId && canonicalBridgePath(r.path, {}) === actual)) return null
+  const previousIds = new Set(repos.map(r => r.id))
+  const started = Date.now()
+  const response = await run(bin, ['repo', 'add', ...local, '--path', dir, '--kind', 'folder', '--json'])
+  const parsed = JSON.parse(response.stdout)
+  const id = extractRepoId(parsed)
+  if (!id) throw new Error(t('shadowProjectMissing'))
+  const repo = parsed.result?.repo
+  if (previousIds.has(id) || (repo?.addedAt ?? started) < started) return null
+  return { id, path: (repo?.path ?? dir) as string, name: (repo?.displayName ?? path.basename(dir)) as string }
 }
 
 async function hideLocalProject(orca: OrcaWorkerApi, projectId: string): Promise<boolean> {
@@ -798,12 +781,6 @@ export async function bridgeLocalFolderWorkspace(
     exactRoot ? list.filter((ws) => path.resolve(ws.path) === exactRoot) : list)
   const directMatch = match(workspaces)
   if (directMatch && directMatch.relativePath) {
-    if (exactRoot) {
-      const { projects } = await orca.host.call('project.list', {})
-      const project = projects.find((p) => (!p.hostId || p.hostId === LOCAL_HOST_ID) && p.path && path.resolve(p.path) === exactRoot)
-      if (!project) return { ok: false, reason: t('shadowProjectMissing'), workspaces }
-      if (!project.hidden && !await hideLocalProject(orca, project.id)) return { ok: false, reason: t('hideShadowFailed'), workspaces }
-    }
     return {
       ok: true,
       workspaceId: directMatch.workspaceId,
@@ -837,23 +814,11 @@ export async function bridgeLocalFolderWorkspace(
     ((bin: string, args: string[]) => execOrcaCli(bin, args, { platform: deps.platform }))
 
   const local = ['--environment', 'local']
-  let createdId: string | undefined
-  let previousIds = new Set<string>()
+  let created: Awaited<ReturnType<typeof addMissingLocalFolder>> = null
   try {
-    const list = await runCli(orcaBin, ['repo', 'list', ...local, '--json'])
-    const repos: { id: string; path: string; sshConnectionId?: string }[] = JSON.parse(list.stdout).result.repos
-    previousIds = new Set(repos.map(repo => repo.id))
-    const actual = canonicalBridgePath(safe.dir, deps)
-    const existing = repos.find(r => !r.sshConnectionId && canonicalBridgePath(r.path, deps) === actual)
-    if (!existing) {
-      const add = await runCli(orcaBin, ['repo', 'add', ...local, '--path', safe.dir, '--kind', 'folder', '--json'])
-      const id = extractRepoId(parseJsonSafe(add.stdout))
-      if (!id) throw new Error(t('shadowProjectMissing'))
-      if (!previousIds.has(id)) createdId = id
-    }
-    if (createdId || exactRoot) {
-      const id = createdId ?? existing?.id
-      if (!id) throw new Error(t('shadowProjectMissing'))
+    created = await addMissingLocalFolder(safe.dir, orcaBin, runCli)
+    if (created) {
+      const id = created.id
       let hidden = false
       if (orca.host.has('project.setHidden')) {
         try {
@@ -871,14 +836,7 @@ export async function bridgeLocalFolderWorkspace(
       }
     }
   } catch (err) {
-    let reason = createdId ? t('bridgeHideFailed', String(err)) : withDetail('registerFailed', err)
-    if (createdId) {
-      try {
-        await rollbackNewFolderRegistration(orcaBin, runCli, createdId, safe.dir, previousIds)
-      } catch (error) {
-        reason += ' ' + t('bridgeRollbackFailed', String(error))
-      }
-    }
+    const reason = created ? t('bridgeHideFailed', String(err)) : withDetail('registerFailed', err)
     return { ok: false, reason, workspaces }
   }
 
@@ -894,6 +852,18 @@ export async function bridgeLocalFolderWorkspace(
     afterMatch = match(workspaces)
   }
 
+  if (created && deps.onCreated) {
+    const { id, path: addedPath, name: initialDisplayName } = created
+    const rootId = id + '::' + addedPath
+    // repo add 在本机生成的兼容项目以 repoId 作为 setupId；删除前再从根工作树复核它。
+    const root = workspaces.find(w => w.id === afterMatch?.workspaceId && w.projectId === id)
+    await deps.onCreated({
+      repoId: id, setupId: id, rootId, workspaceId: root?.id ?? rootId,
+      canonicalPath: fs.realpathSync(addedPath), initialDisplayName,
+      kind: exactRoot ? 'remote-shadow' : 'local-bridge'
+    })
+  }
+
   if (!afterMatch || !afterMatch.relativePath) {
     return {
       ok: false,
@@ -906,7 +876,7 @@ export async function bridgeLocalFolderWorkspace(
     ok: true,
     workspaceId: afterMatch.workspaceId,
     relativePath: afterMatch.relativePath,
-    bridged: Boolean(createdId),
+    bridged: Boolean(created),
     bridgeDir: safe.dir,
     workspaces
   }
