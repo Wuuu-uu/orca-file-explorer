@@ -395,6 +395,14 @@ test('createOpenInOrcaCoordinator: 即时展示提示、防重入去重、成功
   assert.ok(toasts[toasts.length - 1]?.message.includes('IPC timeout'))
 })
 
+test('侧栏保留页面，只在设置页收到隐藏通知时返回文件树', () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url))
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, '..', 'orca-plugin.json'), 'utf8'))
+  assert.equal(manifest.contributes.panels.find((p: { id: string }) => p.id === 'explorer')?.whenHidden, 'keep')
+  const panel = fs.readFileSync(path.join(dir, 'panel.ts'), 'utf8')
+  assert.match(panel, /document\.addEventListener\('visibilitychange', \(\) => \{\s*if \(document\.hidden && !settingsView\.hidden\) leaveSettings\(\)\s*\}\)/)
+})
+
 test('panel.ts 静态防回归校验: 采用容器事件委托与原地选中，严禁在行节点绑定单/双击监听器', () => {
   const dir = path.dirname(fileURLToPath(import.meta.url))
   const panelSource = fs.readFileSync(path.join(dir, 'panel.ts'), 'utf8')

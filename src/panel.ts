@@ -180,6 +180,7 @@ const panelSettings = new PanelSettings(settings, () => {
   renderPendingSettings()
 })
 let editingMinutes = false
+let renderedTreeLocale = settings.locale
 let invalidTimer: number | undefined
 
 let renamingKey: string | null = null
@@ -1014,6 +1015,7 @@ function renderTree(force = false): void {
     return
   }
 
+  renderedTreeLocale = settings.locale
   const hasRoots = roots.length > 0
   emptyStateEl.hidden = hasRoots
   treeScrollEl.hidden = !hasRoots
@@ -3132,12 +3134,17 @@ async function readSettings() {
 function leaveSettings() {
   settingsView.hidden = true
   treeViewEl.hidden = false
-  syncManualHostSelect()
-  renderTree()
-  settingsButton.focus()
+  if (settings.locale !== renderedTreeLocale) {
+    syncManualHostSelect()
+    renderTree()
+  }
+  if (!document.hidden) settingsButton.focus({ preventScroll: true })
 }
 
 function bindSettingsControls() {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && !settingsView.hidden) leaveSettings()
+  })
   settingsButton.addEventListener('click', () => {
     openInOrcaCoordinator.cancel()
     closeContextMenu()
