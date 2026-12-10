@@ -37,15 +37,9 @@
           </button>
         </div>
         <div class="toolbar-actions">
-          <button id="btnAddFolder" class="icon-btn" type="button" data-i18n-title="addLocal" title="Add local folder" data-i18n-aria-label="addLocal" aria-label="Add local folder">
+          <button id="btnImportOrca" class="icon-btn" type="button" data-i18n-title="addFolder" title="Add folder" data-i18n-aria-label="addFolder" aria-label="Add folder" aria-controls="importDrawer">
             <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-            </svg>
-          </button>
-          <button id="btnImportOrca" class="icon-btn" type="button" data-i18n-title="importTip" title="Import an Orca project or enter a local or SSH path" data-i18n-aria-label="importOrPath" aria-label="Import an Orca project or enter a path">
-            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M2.5 4.5A1.25 1.25 0 0 1 3.75 3.25h2.7l1.2 1.35h4.6a1.25 1.25 0 0 1 1.25 1.25v5.9A1.25 1.25 0 0 1 12.25 13h-8.5A1.25 1.25 0 0 1 2.5 11.75V4.5Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-              <path d="M8 6.5v3.5M6.5 8.5L8 10l1.5-1.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </button>
           <button id="btnToggleHidden" class="icon-btn" type="button" data-i18n-title="hiddenTip" title="Show or hide dotfiles" data-i18n-aria-label="toggleHidden" aria-label="Toggle hidden files" aria-pressed="false">
@@ -65,6 +59,11 @@
               <path d="M11.75 2.5v2.4h-2.4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </button>
+          <button id="btnSettings" class="icon-btn" type="button" data-i18n-title="settingsTitle" data-i18n-aria-label="settingsTitle" aria-label="Settings" aria-controls="settingsView">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true">
+              <path d="m9.5 3 .7-1h3.6l.7 2.4 1.5.9 2.5-.6 1.8 3.1-1.7 1.9v1.8l1.7 1.9-1.8 3.1-2.5-.6-1.5.9-.7 2.4h-3.6l-.7-2.4-1.5-.9-2.5.6-1.8-3.1 1.7-1.9V9.7L3.7 7.8l1.8-3.1 2.5.6 1.5-.9Z" transform="translate(0 1.4)"/><circle cx="12" cy="12" r="3.1"/>
+            </svg>
+          </button>
         </div>
       </header>
 
@@ -78,7 +77,10 @@
             </svg>
           </button>
         </div>
-        <div id="importList" class="import-list"></div>
+        <div class="import-list">
+          <button id="btnAddFolder" type="button" class="import-item" data-i18n="chooseFolderAction">Choose a folder…</button>
+          <div id="importList"></div>
+        </div>
         <form id="manualPathForm" class="manual-path-form">
           <select id="manualHostSelect" class="manual-host-select" data-i18n-aria-label="chooseHost" aria-label="Choose this computer or an SSH host" hidden>
             <option value="local" data-i18n="localHost">This computer</option>
@@ -156,6 +158,39 @@
         </div>
       </header>
       <div id="previewBody" class="preview-body" tabindex="0"></div>
+    </section>
+
+    <section id="settingsView" class="view" aria-labelledby="settingsTitle" hidden>
+      <header class="preview-header">
+        <button id="settingsBack" class="icon-btn" type="button" data-i18n-title="backToTreeTip" data-i18n-aria-label="backToTree" aria-label="Back to file tree">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3 5 8l5 5"/></svg>
+        </button>
+        <strong id="settingsTitle" data-i18n="settingsTitle">Settings</strong>
+      </header>
+      <main class="settings-body">
+        <section>
+          <h2 id="languageTitle" data-i18n="languageTitle">Language</h2>
+          <div id="languageGroup" class="segments" role="radiogroup" aria-labelledby="languageTitle">
+            <button type="button" role="radio" data-value="auto" data-i18n="systemLanguage">System</button>
+            <button type="button" role="radio" data-value="en" lang="en">English</button>
+            <button type="button" role="radio" data-value="zh-CN" lang="zh-CN">简体中文</button>
+          </div>
+        </section>
+        <section>
+          <h2 id="graceTitle" data-i18n="tempProjects">Temporary projects</h2>
+          <div id="graceGroup" class="segments" role="radiogroup" aria-labelledby="graceTitle">
+            <button type="button" role="radio" data-value="5">5 min</button>
+            <button type="button" role="radio" data-value="15">15 min</button>
+            <button type="button" role="radio" data-value="30">30 min</button>
+            <button type="button" role="radio" data-value="60">60 min</button>
+            <button type="button" role="radio" data-value="0" data-i18n="graceOff">Off</button>
+          </div>
+          <p id="graceEnabled" class="grace-description"><span data-i18n="gracePrefix"></span><span class="nowrap"><span class="only-zh">离开 </span><input id="graceMinutes" type="text" inputmode="numeric" autocomplete="off" data-i18n-aria-label="retentionMinutes" aria-label="Retention in minutes"><span data-i18n="graceUnit"></span></span><span class="only-en"> after you leave them.</span></p>
+          <p id="graceDisabled" class="grace-description" data-i18n="graceDisabled" hidden></p>
+          <label class="bridge-row"><span id="bridgeLabel" data-i18n="bridgeLabel"></span><button id="bridgeSwitch" type="button" role="switch" aria-labelledby="bridgeLabel"></button></label>
+        </section>
+        <div class="settings-foot"><span data-i18n="moreOptions"></span> <span class="nowrap">File Explorer</span></div>
+      </main>
     </section>
 
     <!-- 右键菜单（全插件唯一允许投影的元素） -->

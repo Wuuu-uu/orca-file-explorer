@@ -76,8 +76,16 @@ export function isDescendantPath(childPath: string, parentPath: string, hostId?:
   return childPath.startsWith(`${cleanParent}${sep}`) || childPath.startsWith(`${cleanParent}/`)
 }
 
+export const DEFAULT_GRACE_MINUTES = 15
+export const MAX_GRACE_MINUTES = 1440
+
+export function validGraceMinutes(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_GRACE_MINUTES
+}
+
 export interface ExplorerSettings {
   language: LanguageSetting
+  tempProjectGraceMinutes: number
   locale: Locale
   showHiddenFiles: boolean
   excludePatterns: string
@@ -246,6 +254,7 @@ declare module 'orca' {
       input: { variant: ThemeVariant; refresh?: boolean; systemLocale?: string }
       output: ExplorerInitState
     }
+    'explorer.bootstrap': PluginRequests['explorer.init']
     'explorer.nav.back': {
       input: Record<string, never> | undefined
       output: { ok: boolean; error?: string }
@@ -280,8 +289,12 @@ declare module 'orca' {
       input: { expandedPaths: string[] }
       output: { ok: true }
     }
+    'explorer.settings.get': {
+      input: Record<string, never> | undefined
+      output: { settings: ExplorerSettings }
+    }
     'explorer.settings.update': {
-      input: { language?: LanguageSetting; showHiddenFiles?: boolean; autoBridgeLocalFolders?: boolean }
+      input: { language?: LanguageSetting; tempProjectGraceMinutes?: number; showHiddenFiles?: boolean; autoBridgeLocalFolders?: boolean }
       output: { settings: ExplorerSettings }
     }
     'explorer.dir.list': {

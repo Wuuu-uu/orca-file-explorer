@@ -39,7 +39,9 @@ import {
   type BridgeLocalResult
 } from './orca-bridge.ts'
 import {
+  DEFAULT_GRACE_MINUTES,
   LOCAL_HOST_ID,
+  validGraceMinutes,
   isRemoteHostId,
   isRuntimeHostId,
   makeNodeKey,
@@ -99,17 +101,15 @@ let activeRemoteQlCache: RemoteQuickLookCache | null = null
 let activeDisposables: Disposable[] = []
 
 async function loadSettings(orca: OrcaWorkerApi, panelLocale?: string): Promise<ExplorerSettings> {
-  const [preference, showHidden, excludePatterns, iconThemePlugin, autoBridge] = await Promise.all([
-    orca.settings.get('language').catch(() => 'auto'),
-    orca.settings.get('showHiddenFiles').catch(() => false),
-    orca.settings.get('excludePatterns').catch(() => DEFAULT_EXCLUDE_PATTERNS),
-    orca.settings.get('iconThemePlugin').catch(() => 'auto'),
-    orca.settings.get('autoBridgeLocalFolders').catch(() => true)
-  ])
+  const {
+    language: preference, showHiddenFiles: showHidden, excludePatterns, iconThemePlugin,
+    autoBridgeLocalFolders: autoBridge, tempProjectGraceMinutes: minutes
+  } = await orca.settings.get()
 
   const language = languageSetting(preference)
   return {
     language,
+    tempProjectGraceMinutes: validGraceMinutes(minutes) ? minutes : DEFAULT_GRACE_MINUTES,
     locale: resolveLocale(language, panelLocale, process.env.LC_ALL, process.env.LANG, Intl.DateTimeFormat().resolvedOptions().locale),
     showHiddenFiles: typeof showHidden === 'boolean' ? showHidden : false,
     excludePatterns:
@@ -287,6 +287,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   let panelLocale: string | undefined
   let cachedSettings: ExplorerSettings = {
     language: 'auto',
+    tempProjectGraceMinutes: DEFAULT_GRACE_MINUTES,
     locale: resolveLocale('auto', process.env.LC_ALL, process.env.LANG, Intl.DateTimeFormat().resolvedOptions().locale),
     showHiddenFiles: false,
     excludePatterns: DEFAULT_EXCLUDE_PATTERNS,
@@ -304,7 +305,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     ) => PluginRequestOutput<K> | Promise<PluginRequestOutput<K>>
   ): void {
     activeDisposables.push(
-      orca.panels.handle(name, (input, context) => track(settingsReady.then(async () => {
+      orca.panels.handle(name, (input, context) => track(settingsReady.catch(() => refreshSettings()).then(async () => {
         lifetime.signal.throwIfAborted()
         const signal = AbortSignal.any([context.signal, lifetime.signal])
         return stripUndefinedDeep(await handler(input, { ...context, signal }))
@@ -364,15 +365,14 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
       mergeCachedWorkspaces()
       if (record.kind === 'remote-shadow') shadowWorkspace = undefined
     }
-  })
+  }, null)
   const bridgeDeps: BridgeLocalDeps = { ...deps.bridgeDeps, onCreated: record => bridges.register(record) }
   function maintain(work: Promise<void>) {
     void track(work).catch(error => console.warn('File Explorer cleanup:', error))
   }
   const unavailableUntil = new Map<string, number>()
   let settingsReady: Promise<ExplorerSettings>
-  refreshSettings()
-  maintain(bridges.wake())
+  maintain(refreshSettings().then(() => bridges.wake()))
 
   function notify(title: string, body: string): void {
     if (!disposed) void orca.host.call('notifications.show', { title: `File Explorer · ${title}`, body }).catch(() => {})
@@ -487,6 +487,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
     const read: Promise<ExplorerSettings> = loadSettings(orca, panelLocale).then(settings => {
       if (settingsReady !== read) return settingsReady
       cachedSettings = settings
+      bridges.setGraceMs(settings.tempProjectGraceMinutes === 0 ? null : settings.tempProjectGraceMinutes * 60_000)
       setLocale(settings.locale)
       if (!deps.iconResolver) iconResolver.reload(settings.iconThemePlugin)
       return settings
@@ -553,14 +554,14 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   }
 
   // 监听用户在 Orca Settings 修改插件设置
-  activeDisposables.push(
-    orca.settings.onDidChange(() => {
-      void refreshSettings().then(settings => postPanel('explorer.settings.changed', { settings }))
-    })
-  )
+  if (orca.settings.onDidChange) {
+    activeDisposables.push(orca.settings.onDidChange(() => {
+      maintain(refreshSettings().then(settings => postPanel('explorer.settings.changed', { settings })))
+    }))
+  }
 
   // 1. 初始化状态
-  handlePanel('explorer.init', async ({ variant, systemLocale }) => {
+  async function bootstrap({ variant, systemLocale }: PluginRequestInput<'explorer.bootstrap'>) {
     maintain(bridges.wake())
     if (systemLocale) panelLocale = systemLocale
     void track(discoverInBackground()).catch(() => {})
@@ -594,7 +595,9 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
       platform,
       sshHosts
     }
-  })
+  }
+  handlePanel('explorer.init', bootstrap)
+  handlePanel('explorer.bootstrap', bootstrap)
 
   // 2. 一键返回上一页（返回刚才的聊天/工作区）
   handlePanel('explorer.nav.back', async () => {
@@ -943,7 +946,12 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: Partial<WorkerDeps> 
   })
 
   // 9. 面板内切换设置
-  handlePanel('explorer.settings.update', async ({ language, showHiddenFiles, autoBridgeLocalFolders }) => {
+  handlePanel('explorer.settings.get', async () => ({ settings: await refreshSettings() }))
+  handlePanel('explorer.settings.update', async ({ language, showHiddenFiles, autoBridgeLocalFolders, tempProjectGraceMinutes }) => {
+    if (tempProjectGraceMinutes !== undefined) {
+      if (!validGraceMinutes(tempProjectGraceMinutes)) throw new RangeError(t('invalidGraceMinutes'))
+      await orca.settings.set('tempProjectGraceMinutes', tempProjectGraceMinutes)
+    }
     if (language !== undefined) await orca.settings.set('language', language)
     if (typeof showHiddenFiles === 'boolean') {
       await orca.settings.set('showHiddenFiles', showHiddenFiles)

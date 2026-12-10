@@ -20,7 +20,7 @@ For remote folders, set up a host in Orca with an SSH alias that works without a
 
 ## Browse and preview
 
-- Use **Add local folder** to choose a folder. Open **Import an Orca project** to select an existing workspace or enter a path such as `~/Documents`. For an SSH path, choose the host first.
+- Click **+** and select **Choose a folder…**, an existing Orca workspace, or enter a path such as `~/Documents`. For an SSH path, choose the host first.
 - Expand folders on demand. The toolbar refreshes the tree, toggles dotfiles, and collapses folders. Filename search covers mounted **local** folders.
 - Right-click a local item to create, rename, reveal, copy a link, or move it to the trash. Confirm deletion in the same menu. Removing a mounted folder from the list keeps the files on disk.
 - Open code, Markdown, HTML, JSON/JSONL, logs, or CSV/TSV in the panel. JSON and tables have a raw view. Table previews preserve quoted fields and newlines, align numeric columns on the right, and display a header and up to 499 data rows. The summary counts data rows in up to 2 MiB of source data. For larger files it shows a lower bound. Text previews show up to 256 KiB.
@@ -45,7 +45,7 @@ For remote folders, set up a host in Orca with an SSH alias that works without a
 
 File Explorer opens local and SSH files in an existing Orca workspace when possible. For SSH files it resolves symbolic links first. If the real file lies outside the available workspaces, or the desktop cannot open it there, the plugin downloads a copy of a regular file up to **15 MiB** into a shared preview workspace. Reopening preserves an unsynced draft. A clean copy refreshes when the remote contents change. Images, PDFs, and Office documents open in their Orca viewers.
 
-**Temporary workspaces.** Hidden local folder projects created by File Explorer become eligible for removal **15 minutes after you leave**. Returning resets the timer. If the plugin was asleep, it checks on wake. Cleanup removes the Orca registration and preserves files on disk. Unsynced remote drafts delay cleanup. Unhide the project, rename or pin its root workspace, add a comment or worktree, or open a terminal or agent in it to keep it permanently.
+**Temporary workspaces.** Hidden local folder projects created by File Explorer become eligible for removal **15 minutes after you leave** by default. Returning resets the timer. If the plugin was asleep, it checks on wake. Cleanup removes the Orca registration and preserves files on disk. Unsynced remote drafts delay cleanup. Unhide the project, rename or pin its root workspace, add a comment or worktree, or open a terminal or agent in it to keep it permanently.
 
 In Orca 1.4.301, repeating `orca repo add` on an already hidden folder leaves its metadata unchanged. To keep that project, unhide it in Orca’s hidden projects list or open a terminal there.
 
@@ -71,17 +71,18 @@ File Explorer runs a trusted Node.js worker under your operating-system account.
 | `workspace:read` | List workspaces and projects for import and determine which workspace owns a file. |
 | `workspace:write` | Open workspaces and editor tabs, register and hide folder workspaces when needed, and return to the previous Orca view. |
 | `storage:own` | Save mounted folders, pins, expanded tree items, and the identities and departure times of temporary projects. |
-| `settings:own` | Read the five plugin settings, receive changes, and persist changes made from the panel. |
+| `settings:own` | Read the six plugin settings, receive changes, and persist changes made from the panel. |
 | `notifications:show` | Show the result of a remote save, including conflicts and reconnect instructions. |
 | `editor.save.before` | Check explicit saves of files inside this plugin’s shadow workspace. Other files pass immediately, with no file reads, network requests, or changes to their save. |
 
 ## Settings
 
-Changes take effect while the panel is open.
+Open the gear in the toolbar to change the interface language, temporary project retention, or how unregistered local folders open. Changes are saved immediately and shared with **Orca Settings › Plugins › File Explorer**. In the retention field, press Enter or leave the field to apply a custom value.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `language` | `auto` | Follow the system language, or choose English (`en`) or Simplified Chinese (`zh-CN`). Chinese system locales use Simplified Chinese. Other locales use English. |
+| `tempProjectGraceMinutes` | `15` | Wait 1–1440 minutes after leaving a temporary project. Choose 0 to turn cleanup off. Changing this setting recalculates existing deadlines from the time you left. |
 | `showHiddenFiles` | `false` | Show names beginning with a dot. Exclusions still apply. |
 | `excludePatterns` | `.git,node_modules,__pycache__,.DS_Store,.venv,dist,build,.next,.cache` | Hide comma-separated names or patterns. Use `*` for any number of characters and `?` for one. |
 | `iconThemePlugin` | `auto` | Discover installed icon themes, preferring `stablyai.orca-material-icons`, or specify a plugin directory name or absolute path. |

@@ -80,9 +80,9 @@ test('独立 Orca 配置中的真实项目到期、认领、切回与跨休眠�
   }
   const removed = new Set<string>()
   const grace = 150
-  const start = () => new EphemeralBridges({ storage, projects: services, context,
+  const start = (graceMs: number | null = grace) => new EphemeralBridges({ storage, projects: services, context,
     hasDraft: () => shadows.hasUnsyncedDraft(), removed: record => { removed.add(record.repoId) }
-  }, grace)
+  }, graceMs)
   const create = async (name: string): Promise<BridgeRegistration> => {
     const folder = path.join(dir, name)
     await fs.mkdir(folder)
@@ -161,6 +161,19 @@ test('独立 Orca 配置中的真实项目到期、认领、切回与跨休眠�
     const timed = await create('timer')
     manager = start()
     await manager.register(timed)
+    manager.setGraceMs(grace * 1000)
+    await delay(grace + 50)
+    assert.equal(removed.has(timed.repoId), false)
+    manager.setGraceMs(grace)
+    manager.setGraceMs(null)
+    await manager.wake()
+    assert.equal(removed.has(timed.repoId), false)
+    assert.equal((await storage.get())[0].repoId, timed.repoId)
+    await manager.stop()
+    manager = start(null)
+    await manager.wake()
+    assert.equal(removed.has(timed.repoId), false)
+    manager.setGraceMs(grace)
     await waitFor(() => removed.has(timed.repoId))
     assert.equal((await fs.stat(timed.canonicalPath)).isDirectory(), true)
     const shadow = { ...await create('remote-shadow'), kind: 'remote-shadow' as const }

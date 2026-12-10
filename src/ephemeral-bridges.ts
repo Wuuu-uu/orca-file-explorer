@@ -1,8 +1,9 @@
 import * as fs from 'node:fs'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { execOrcaCli, locateOrcaBinary, type BridgeLocalDeps } from './orca-bridge.ts'
+import { DEFAULT_GRACE_MINUTES } from './protocol.ts'
 
-export const BRIDGE_GRACE_MS = 15 * 60 * 1000
+export const BRIDGE_GRACE_MS = DEFAULT_GRACE_MINUTES * 60_000
 const RETRY_MS = 60_000
 const STORAGE_KEY = 'ephemeralBridges'
 
@@ -147,7 +148,7 @@ export class EphemeralBridges {
   private inspections = new Set<string>()
   private jobs = new Set<Promise<void>>()
 
-  constructor(private services: Services, private graceMs = BRIDGE_GRACE_MS) {
+  constructor(private services: Services, private graceMs: number | null = BRIDGE_GRACE_MS) {
     this.ready = services.storage.get(STORAGE_KEY).then(value => {
       if (Array.isArray(value)) {
         for (const entry of value as EphemeralBridge[]) {
@@ -156,6 +157,13 @@ export class EphemeralBridges {
         }
       }
     })
+  }
+
+  setGraceMs(graceMs: number | null) {
+    if (this.graceMs === graceMs || this.stopped) return
+    this.graceMs = graceMs
+    for (const record of this.records.values()) this.schedule(record)
+    void this.sweep()
   }
 
   private persist() {
@@ -230,7 +238,7 @@ export class EphemeralBridges {
   private schedule(record: EphemeralBridge, minDelay = 0) {
     clearTimeout(this.timers.get(record.repoId))
     this.timers.delete(record.repoId)
-    if (record.lastLeftAt === null || this.stopped || !this.records.has(record.repoId)) return
+    if (this.graceMs === null || record.lastLeftAt === null || this.stopped || !this.records.has(record.repoId)) return
     const delay = Math.max(minDelay, record.lastLeftAt + this.graceMs - Date.now(), 0)
     const timer = setTimeout(() => {
       this.timers.delete(record.repoId)
@@ -241,23 +249,24 @@ export class EphemeralBridges {
   }
 
   private due(record: EphemeralBridge) {
-    return !this.stopped && this.records.get(record.repoId) === record &&
+    return this.graceMs !== null && !this.stopped && this.records.get(record.repoId) === record &&
       record.lastLeftAt !== null && Date.now() - record.lastLeftAt >= this.graceMs
   }
 
   private sweep() {
     for (const record of this.records.values()) {
       if (this.stopped || this.inspections.has(record.repoId)) continue
-      if (!this.due(record)) {
+      if (this.graceMs !== null && !this.due(record)) {
         if (!this.timers.has(record.repoId)) this.schedule(record)
         continue
       }
       this.inspections.add(record.repoId)
+      const previousGrace = this.graceMs
       const job = this.cleanup(record).catch(error => console.warn('File Explorer cleanup:', error))
         .finally(() => {
           this.inspections.delete(record.repoId)
           this.jobs.delete(job)
-          this.schedule(record, this.due(record) ? RETRY_MS : 0)
+          this.schedule(record, previousGrace === this.graceMs && this.due(record) ? RETRY_MS : 0)
         })
       this.jobs.add(job)
     }
@@ -267,13 +276,13 @@ export class EphemeralBridges {
   private cleanup(record: EphemeralBridge) {
     return this.locks.cleanup(record.canonicalPath, async signal => {
       const decision = await this.services.projects.inspect(record, signal)
-      if (signal.aborted || !this.due(record)) return false
+      if (signal.aborted || this.stopped || this.records.get(record.repoId) !== record) return false
       if (decision !== 'eligible') {
         this.forget(record, decision === 'removed')
         await this.persist()
         return false
       }
-      if (record.kind === 'remote-shadow' && await this.services.hasDraft()) return false
+      if (!this.due(record) || (record.kind === 'remote-shadow' && await this.services.hasDraft())) return false
       const revision = this.focusRevision
       const focus = await this.services.context()
       if (signal.aborted || revision !== this.focusRevision || !this.due(record)) return false

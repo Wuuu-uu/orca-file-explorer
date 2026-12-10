@@ -88,6 +88,18 @@ test('Orca settings changes reach the panel and worker before a panel has opened
     deactivate
   })
   try {
+    await settings.set('tempProjectGraceMinutes', 37)
+    const changed = await worker.request('explorer.settings.get', {})
+    assert.equal(changed.settings.tempProjectGraceMinutes, 37)
+    const latest = worker.posts.filter(post => post.event === 'explorer.settings.changed').at(-1)
+    assertStrictJsonValue(latest?.payload)
+    assert.deepEqual(latest?.payload, changed)
+    for (const value of [-1, 1441, 1.5, '30']) {
+      await settings.set('tempProjectGraceMinutes', value)
+      const current = await worker.request('explorer.settings.get', {})
+      assert.equal(current.settings.tempProjectGraceMinutes, 15)
+      assertStrictJsonValue(current)
+    }
     for (const [language, message] of [['zh-CN', '名称不能为空'], ['en', 'Enter a name.']] as const) {
       await settings.set('language', language)
       const response = await worker.request('explorer.fs.create', {

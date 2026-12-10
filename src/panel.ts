@@ -1,4 +1,5 @@
 import { resolveLocale, t, translateMarkup, withDetail } from './i18n.ts'
+import { PanelSettings, type SettingsPatch } from './panel-settings.ts'
 // 本地文件浏览器 HTML 面板交互逻辑：树形懒加载、Orca 原生打开与一键返回、SSH 远端只读浏览、Material Icons 按需缓存与内嵌预览。
 import type {
   PluginRequestArgs,
@@ -8,6 +9,9 @@ import type {
 } from 'orca'
 import { buildMarkdownLink, escapeHtml, formatJson, highlightCode, renderMarkdownSafe, tablePreviewParts } from './markdown.ts'
 import {
+  DEFAULT_GRACE_MINUTES,
+  MAX_GRACE_MINUTES,
+  validGraceMinutes,
   LOCAL_HOST_ID,
   getParentPath,
   isDescendantPath,
@@ -105,6 +109,12 @@ const btnImportOrcaEl = document.getElementById('btnImportOrca') as HTMLButtonEl
 const btnToggleHiddenEl = document.getElementById('btnToggleHidden') as HTMLButtonElement
 const btnCollapseAllEl = document.getElementById('btnCollapseAll') as HTMLButtonElement
 const btnRefreshEl = document.getElementById('btnRefresh') as HTMLButtonElement
+const settingsView = document.getElementById('settingsView') as HTMLElement
+const settingsButton = document.getElementById('btnSettings') as HTMLButtonElement
+const languageGroup = document.getElementById('languageGroup') as HTMLElement
+const graceGroup = document.getElementById('graceGroup') as HTMLElement
+const graceInput = document.getElementById('graceMinutes') as HTMLInputElement
+const bridgeSwitch = document.getElementById('bridgeSwitch') as HTMLButtonElement
 const importDrawerEl = document.getElementById('importDrawer') as HTMLElement
 const closeImportBtnEl = document.getElementById('closeImportBtn') as HTMLButtonElement
 const importListEl = document.getElementById('importList') as HTMLElement
@@ -140,6 +150,7 @@ let roots: MountedRoot[] = []
 let sshHosts: SshHostInfo[] = []
 let settings: ExplorerSettings = {
   language: 'auto',
+  tempProjectGraceMinutes: DEFAULT_GRACE_MINUTES,
   locale: resolveLocale('auto', navigator.language),
   showHiddenFiles: false,
   excludePatterns: '',
@@ -164,6 +175,12 @@ let searchError: string | null = null
 let searchTimer: number | null = null
 let searchSeq = 0
 let settingsChangeCount = 0
+const panelSettings = new PanelSettings(settings, () => {
+  settingsChangeCount++
+  renderPendingSettings()
+})
+let editingMinutes = false
+let invalidTimer: number | undefined
 
 let renamingKey: string | null = null
 let inlineCreate: { parentDir: string; parentNodeKey: string; rootKey: string; isDir: boolean } | null = null
@@ -1528,7 +1545,7 @@ async function refreshAll(localOnly = false, refresh = false): Promise<void> {
   const initState = await requestWorker('explorer.init', { variant, refresh, systemLocale: navigator.language })
   platform = initState.platform || platform
   roots = initState.roots
-  if (beforeRefresh === settingsChangeCount) applySettings(initState.settings)
+  if (beforeRefresh === settingsChangeCount) panelSettings.receive(initState.settings)
   sshHosts = initState.sshHosts ?? []
   activeQuickLookKey = initState.quickLookPath
   syncManualHostSelect()
@@ -2800,8 +2817,12 @@ async function handleTreeKeydown(e: KeyboardEvent): Promise<void> {
 // ---------- 全局事件绑定与初始化 ----------
 
 function bindEvents(): void {
+  bindSettingsControls()
   btnNavBackEl.addEventListener('click', () => void navigateBack())
-  btnAddFolderEl.addEventListener('click', () => void pickAndMountFolder())
+  btnAddFolderEl.addEventListener('click', () => {
+    importDrawerEl.hidden = true
+    void pickAndMountFolder()
+  })
   emptyAddBtnEl.addEventListener('click', () => void pickAndMountFolder())
   btnImportOrcaEl.addEventListener('click', () => void toggleImportDrawer())
   emptyImportLinkEl.addEventListener('click', () => void toggleImportDrawer(true))
@@ -2828,7 +2849,7 @@ function bindEvents(): void {
     void (async () => {
       const nextVal = !settings.showHiddenFiles
       const res = await requestWorker('explorer.settings.update', { showHiddenFiles: nextVal })
-      applySettings(res.settings)
+      panelSettings.receive(res.settings)
       await refreshAll(false)
       showToast(settings.showHiddenFiles ? t('hiddenShown') : t('hiddenHidden'))
     })()
@@ -2961,6 +2982,14 @@ function bindEvents(): void {
 
   // 全局快捷键：Cmd/Ctrl+F 或 `/` 聚焦搜索；预览页（含加载中/失败态）Esc 必可返回 / 空格 Quick Look（防连发）
   document.addEventListener('keydown', (e) => {
+    if (!settingsView.hidden) {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        if (document.activeElement === graceInput && editingMinutes) resetMinutes()
+        else leaveSettings()
+      }
+      return
+    }
     const activeTag = (document.activeElement?.tagName ?? '').toLowerCase()
     const isEditing = activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select'
     const isPreviewVisible = !previewViewEl.hidden
@@ -3028,11 +3057,48 @@ function bindEvents(): void {
   window.addEventListener('resize', () => closeContextMenu())
 }
 
-function applySettings(next: ExplorerSettings): void {
+function setRadio(group: HTMLElement, value: string) {
+  const buttons = Array.from(group.querySelectorAll<HTMLButtonElement>('button'))
+  const selected = buttons.find(button => button.dataset.value === value)
+  for (const button of buttons) {
+    button.setAttribute('aria-checked', String(button === selected))
+    button.tabIndex = button === (selected ?? buttons[0]) ? 0 : -1
+  }
+}
+
+function customMinutes() {
+  const value = Number(graceInput.value)
+  return /^\d+$/.test(graceInput.value) && validGraceMinutes(value) && value > 0 ? value : null
+}
+
+function renderSettingsControls() {
+  const minutes = settings.tempProjectGraceMinutes
+  setRadio(languageGroup, settings.language)
+  setRadio(graceGroup, editingMinutes ? String(customMinutes() ?? '') : String(minutes))
+  for (const button of Array.from(graceGroup.querySelectorAll<HTMLButtonElement>('button:not([data-i18n])'))) {
+    const label = t('gracePreset', button.dataset.value)
+    if (button.textContent !== label) button.textContent = label
+  }
+  document.getElementById('graceEnabled')!.hidden = minutes === 0
+  document.getElementById('graceDisabled')!.hidden = minutes !== 0
+  if (!editingMinutes) graceInput.value = String(minutes)
+  bridgeSwitch.setAttribute('aria-checked', String(settings.autoBridgeLocalFolders))
+}
+
+function resetMinutes() {
+  editingMinutes = false
+  renderSettingsControls()
+}
+
+function renderPendingSettings() {
+  const next = panelSettings.visible(navigator.language)
   const changed = next.locale !== settings.locale
+  if (next.tempProjectGraceMinutes !== settings.tempProjectGraceMinutes) editingMinutes = false
   settings = next
+  if (changed) translateMarkup(document, next.locale)
+  renderSettingsControls()
   if (!changed) return
-  translateMarkup(document, next.locale)
+  if (!settingsView.hidden) return
   syncManualHostSelect()
   toastEl.hidden = true
   closeContextMenu()
@@ -3045,6 +3111,106 @@ function applySettings(next: ExplorerSettings): void {
       void loadInlinePreview(previewTarget, false)
     }
   }
+}
+
+function changeSetting(patch: SettingsPatch) {
+  void panelSettings.write(patch, async value => (await requestWorker('explorer.settings.update', value)).settings)
+    .catch(error => showToast(t('settingSaveFailed', error instanceof Error ? error.message : String(error))))
+}
+
+async function readSettings() {
+  await panelSettings.settled
+  const before = ++settingsChangeCount
+  try {
+    const result = await requestWorker('explorer.settings.get', {})
+    if (before === settingsChangeCount) panelSettings.receive(result.settings)
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : String(error))
+  }
+}
+
+function leaveSettings() {
+  settingsView.hidden = true
+  treeViewEl.hidden = false
+  syncManualHostSelect()
+  renderTree()
+  settingsButton.focus()
+}
+
+function bindSettingsControls() {
+  settingsButton.addEventListener('click', () => {
+    openInOrcaCoordinator.cancel()
+    closeContextMenu()
+    importDrawerEl.hidden = true
+    treeViewEl.hidden = true
+    settingsView.hidden = false
+    resetMinutes()
+    languageGroup.querySelector<HTMLButtonElement>('[aria-checked="true"]')!.focus()
+    const focused = document.activeElement
+    void readSettings().then(() => {
+      if (!settingsView.hidden && document.activeElement === focused && languageGroup.contains(focused)) {
+        languageGroup.querySelector<HTMLButtonElement>('[aria-checked="true"]')!.focus()
+      }
+    })
+  })
+  document.getElementById('settingsBack')!.addEventListener('click', leaveSettings)
+  window.addEventListener('focus', () => { void readSettings() })
+  for (const group of [languageGroup, graceGroup]) {
+    const buttons = Array.from(group.querySelectorAll<HTMLButtonElement>('button'))
+    for (const [index, button] of buttons.entries()) {
+      button.addEventListener('click', () => {
+        const value = button.dataset.value!
+        if (group === languageGroup) changeSetting({ language: value as ExplorerSettings['language'] })
+        else {
+          editingMinutes = false
+          changeSetting({ tempProjectGraceMinutes: Number(value) })
+        }
+      })
+      button.addEventListener('keydown', event => {
+        const targets: Record<string, number> = {
+          ArrowLeft: (index + buttons.length - 1) % buttons.length, ArrowRight: (index + 1) % buttons.length,
+          Home: 0, End: buttons.length - 1
+        }
+        const next = targets[event.key]
+        if (next === undefined) return
+        event.preventDefault()
+        buttons[next].focus()
+        buttons[next].click()
+      })
+    }
+  }
+  bridgeSwitch.addEventListener('click', () => changeSetting({ autoBridgeLocalFolders: !settings.autoBridgeLocalFolders }))
+  const typed = () => {
+    editingMinutes = graceInput.value !== String(settings.tempProjectGraceMinutes)
+    setRadio(graceGroup, String(customMinutes() ?? ''))
+  }
+  const commit = () => {
+    if (!editingMinutes) return
+    const value = customMinutes()
+    if (value === null) {
+      resetMinutes()
+      graceInput.setAttribute('aria-invalid', 'true')
+      window.clearTimeout(invalidTimer)
+      invalidTimer = window.setTimeout(() => graceInput.removeAttribute('aria-invalid'), 1200)
+      return
+    }
+    editingMinutes = false
+    changeSetting({ tempProjectGraceMinutes: value })
+  }
+  graceInput.addEventListener('input', typed)
+  graceInput.addEventListener('blur', event => {
+    if (event.relatedTarget instanceof HTMLElement && graceGroup.contains(event.relatedTarget)) resetMinutes()
+    else commit()
+  })
+  graceInput.addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); commit(); return }
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+    event.preventDefault()
+    const base = customMinutes() ?? settings.tempProjectGraceMinutes
+    const step = (event.shiftKey ? 5 : 1) * (event.key === 'ArrowUp' ? 1 : -1)
+    graceInput.value = String(Math.min(MAX_GRACE_MINUTES, Math.max(1, base + step)))
+    typed()
+  })
 }
 
 async function init(): Promise<void> {
@@ -3078,10 +3244,11 @@ async function init(): Promise<void> {
   })
 
   orca.plugin.on('explorer.settings.changed', ({ settings: nextSettings }) => {
-    settingsChangeCount++
-    applySettings(nextSettings)
-    resetIconCache()
-    void refreshAll(false)
+    const previous = panelSettings.saved
+    panelSettings.receive(nextSettings)
+    if (previous.iconThemePlugin !== nextSettings.iconThemePlugin) resetIconCache()
+    if (previous.iconThemePlugin !== nextSettings.iconThemePlugin || previous.showHiddenFiles !== nextSettings.showHiddenFiles ||
+      previous.excludePatterns !== nextSettings.excludePatterns) void refreshAll(false)
   })
 
   orca.plugin.on('explorer.remote.saved', ({ alias, path, realPath }) => {
@@ -3096,10 +3263,10 @@ async function init(): Promise<void> {
 
   try {
     const beforeRefresh = settingsChangeCount
-    const state = await requestWorker('explorer.init', { variant, systemLocale: navigator.language })
+    const state = await requestWorker('explorer.bootstrap', { variant, systemLocale: navigator.language })
     platform = state.platform || 'darwin'
     roots = state.roots
-    if (beforeRefresh === settingsChangeCount) applySettings(state.settings)
+    if (beforeRefresh === settingsChangeCount) panelSettings.receive(state.settings)
     sshHosts = state.sshHosts ?? []
     activeQuickLookKey = state.quickLookPath
     syncManualHostSelect()

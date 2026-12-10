@@ -13,6 +13,7 @@ import { QuickLookManager, RemoteQuickLookCache, type SpawnLikeProcess } from '.
 import { SSH_ALIAS_MISMATCH_HINT, SshHostRegistry, PersistentSshSessionPool, REMOTE_PYTHON_SCRIPT } from './remote-ssh.ts'
 import { assertStrictJsonValue } from './test-helpers.ts'
 import * as workerMain from './worker.ts'
+import { PanelSettings, type SettingsPatch } from './panel-settings.ts'
 
 const tempDirs: string[] = []
 const daemonPools: PersistentSshSessionPool[] = []
@@ -351,6 +352,28 @@ test('worker: 覆盖全部 21 个 handler（含 nav.back、自动隐藏桥接与
   // 1. explorer.init
   const initState = await strictRequest(worker, 'explorer.init', { variant: 'dark', systemLocale: 'zh-Hans' })
   assert.equal(initState.settings.language, 'auto')
+  assert.equal(initState.settings.tempProjectGraceMinutes, 15)
+  for (const minutes of [0, 1, 42, 1440]) {
+    const patch = { tempProjectGraceMinutes: minutes, language: 'en' as const, autoBridgeLocalFolders: false }
+    const updated = await strictRequest(worker, 'explorer.settings.update', patch)
+    assert.equal(updated.settings.tempProjectGraceMinutes, minutes)
+    assert.deepEqual(await strictRequest(worker, 'explorer.settings.get', {}), updated)
+  }
+  for (const invalid of [-1, 1441, 1.5]) {
+    await assert.rejects(() => strictRequest(worker, 'explorer.settings.update', { tempProjectGraceMinutes: invalid }))
+  }
+  const boot = await strictRequest(worker, 'explorer.bootstrap', { variant: 'dark' })
+  assert.equal(boot.settings.tempProjectGraceMinutes, 1440)
+  const displayed: number[] = []
+  const form = new PanelSettings(boot.settings, () => displayed.push(form.visible('en').tempProjectGraceMinutes))
+  const save = async (input: SettingsPatch) => (await strictRequest(worker, 'explorer.settings.update', input)).settings
+  const rejected = form.write({ tempProjectGraceMinutes: 1441 }, save)
+  const accepted = form.write({ autoBridgeLocalFolders: true }, save)
+  await assert.rejects(() => rejected)
+  await accepted
+  assert.deepEqual(displayed, [1441, 1441, 1440, 1440])
+  assert.equal(form.visible('en').autoBridgeLocalFolders, true)
+  await strictRequest(worker, 'explorer.settings.update', { tempProjectGraceMinutes: 15, language: 'auto', autoBridgeLocalFolders: true })
   assert.equal(initState.settings.locale, 'zh-CN')
   for (const [language, expected] of [['en', 'en'], ['zh-CN', 'zh-CN'], ['auto', 'zh-CN']] as const) {
     const { settings } = await strictRequest(worker, 'explorer.settings.update', { language })
